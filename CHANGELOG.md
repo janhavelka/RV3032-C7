@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The ESP32-S2 native console checks USB endpoint space before writing
   output or flushing a prompt. The native adapter now sleeps for the
   remaining EEPROM wait time if its initial delay ends early.
+- Stop recompiling the Arduino framework on every PlatformIO build.
+  `generate_version.py` now also runs as a `post:` script and adds the build
+  time and commit to project sources only. Without the `post:` entry it warns
+  and keeps the old global defines.
 
 ## [3.1.0] - 2026-09-12
 
