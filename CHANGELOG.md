@@ -49,7 +49,7 @@ charging policy and persistent-access recovery, completes the cooperative
 EEPROM timing and result contracts, hardens the example transport and HIL
 validation, and consolidates maintained documentation.
 
-### Migration from 3.0.1
+**Migration from 3.0.1**
 
 Rebuild the library and all consumers together. `Config` appends
 `primaryCellI2cTimeoutMs`, and `SettingsSnapshot` appends that timeout plus
