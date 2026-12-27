@@ -4,6 +4,12 @@
 
 **1 confirmed functional bug.**
 
+> **Reviewed 2026-12-27 · retain #1 at medium severity.**
+> A separate host probe reproduced the stale ESYN write for CLKDE, edge and
+> debounce, including a request that leaves CLKDE unchanged. Rejecting writes
+> while armed would change behavior expected by the native and HIL tests.
+> [Individual verdicts, reproduction and regression coverage](https://github.com/janhavelka/RV3032-C7/blob/main/test/audit-coverage.md)
+
 ## Scope and evidence
 
 Calendar and alarm encoding, cooperative calendar and configuration state machines, mixed Control/Status register operations, timestamp capture/reset, backup and generic persistence admission and cleanup.
