@@ -2204,6 +2204,10 @@ void test_raw_access_allowlists_block_side_effect_routes() {
   }
 
   uint8_t crossing[2] = {};
+  const uint8_t evi = RV3032::cmd::REG_EVI_CONTROL;
+  TEST_ASSERT_TRUE(rtc.writeRegister(evi, 0x01).is(RV3032::Err::INVALID_PARAM));
+  TEST_ASSERT_TRUE(rtc.writeRegisters(evi, crossing, 2).is(RV3032::Err::INVALID_PARAM));
+  TEST_ASSERT_TRUE(rtc.startRegisterUpdateJob(evi, 0x01, 0).is(RV3032::Err::INVALID_PARAM));
   TEST_ASSERT_EQUAL_UINT8(
       static_cast<uint8_t>(RV3032::Err::INVALID_PARAM),
       static_cast<uint8_t>(rtc.readRegisters(0x38, crossing, 2).code));
@@ -5021,6 +5025,78 @@ void test_clkout_factory_defaults_and_persistence_contract() {
         static_cast<uint8_t>(observed.xtalFrequency));
     TEST_ASSERT_EQUAL_UINT16(16, observed.highFrequencyDivider);
   }
+}
+
+void test_hil_evi_snapshot_failure_or_existing_arm_preserves_evidence() {
+  using namespace RV3032::cmd;
+  for (bool armed : {false, true}) {
+    for (uint32_t fault : {0U, 1U, 2U}) {
+      if (!armed && !fault) continue;
+      FakeRv3032 chip;
+      chip.direct[REG_EVI_CONTROL] = armed ? 0x01 : 0;
+      chip.direct[REG_CONTROL2] = 1u << CTRL2_EIE_BIT;
+      chip.direct[REG_TS_EVI_COUNT] = 3;
+      chip.direct[REG_STATUS] = 0x3C;
+      chip.failOrdinal = fault;
+      bindHilPhysicalChip(chip);
+      runEviControlAndStatusTests();
+      releaseHilPhysicalChip();
+
+      TEST_ASSERT_EQUAL_UINT32(fault ? 1 : 0, gStats.fail);
+      TEST_ASSERT_EQUAL_UINT32(armed && fault != 1 ? 1 : 0, gStats.skip);
+      TEST_ASSERT_EQUAL_UINT32(0, countWritesTo(chip, REG_EVI_CONTROL));
+      TEST_ASSERT_EQUAL_UINT32(0, countWritesTo(chip, REG_TS_CONTROL));
+      TEST_ASSERT_EQUAL_HEX8(1u << CTRL2_EIE_BIT, chip.direct[REG_CONTROL2]);
+      TEST_ASSERT_EQUAL_UINT8(3, chip.direct[REG_TS_EVI_COUNT]);
+      TEST_ASSERT_EQUAL_HEX8(1u << STATUS_EVF_BIT, chip.direct[REG_STATUS]);
+    }
+  }
+}
+
+void test_hil_evi_restoration_precedes_timestamp_reset_and_interrupt_enable() {
+  using namespace RV3032::cmd;
+  const uint8_t arm = 0xF1;
+  const uint8_t eie = 1u << CTRL2_EIE_BIT;
+  auto exercise = [=](FakeRv3032& chip) {
+    chip.direct[REG_CONTROL2] = eie;
+    chip.direct[REG_STATUS] = 0x3C;
+    chip.direct[REG_TS_EVI_COUNT] = 3;
+    chip.direct[REG_TS_EVI_DATE] = 1;
+    chip.direct[REG_TS_EVI_MONTH] = 1;
+    bindHilPhysicalChip(chip);
+    runEviControlAndStatusTests();
+    releaseHilPhysicalChip();
+    TEST_ASSERT_EQUAL_UINT32(1, countWritesMatching(chip, REG_EVI_CONTROL, &arm, 1));
+  };
+  FakeRv3032 baseline;
+  exercise(baseline);
+  TEST_ASSERT_EQUAL_UINT32(0, gStats.fail);
+  TEST_ASSERT_EQUAL_HEX8(0, baseline.direct[REG_EVI_CONTROL]);
+  TEST_ASSERT_EQUAL_HEX8(eie, baseline.direct[REG_CONTROL2]);
+  TEST_ASSERT_EQUAL_UINT8(0, baseline.direct[REG_TS_EVI_COUNT]);
+  TEST_ASSERT_EQUAL_HEX8(0, baseline.direct[REG_STATUS]);
+
+  const uint32_t armWrite = findWriteOrdinal(baseline, REG_EVI_CONTROL, 3);
+  TEST_ASSERT_NOT_EQUAL(0, armWrite);
+  TEST_ASSERT_EQUAL_HEX8(arm, baseline.log[armWrite - 1].data[0]);
+  const uint32_t disarmWrite = findWriteOrdinal(baseline, REG_EVI_CONTROL, 4);
+  const uint32_t restoreClkde = findLastWriteOrdinal(baseline, REG_EVI_CONTROL);
+  auto checkFailure = [&](uint32_t failed, uint32_t ignored, uint8_t expectedEvi) {
+    FakeRv3032 chip;
+    chip.failOrdinal = failed;
+    chip.failWriteAfterCommit = true;
+    chip.ignoreWriteOrdinal = ignored;
+    exercise(chip);
+    TEST_ASSERT_TRUE(gStats.fail > 0);
+    TEST_ASSERT_EQUAL_UINT8(3, chip.direct[REG_TS_EVI_COUNT]);
+    TEST_ASSERT_EQUAL_HEX8(1u << STATUS_EVF_BIT, chip.direct[REG_STATUS]);
+    TEST_ASSERT_EQUAL_HEX8(expectedEvi, chip.direct[REG_EVI_CONTROL]);
+    TEST_ASSERT_EQUAL_HEX8(expectedEvi == 0 ? eie : 0, chip.direct[REG_CONTROL2]);
+  };
+  checkFailure(armWrite, 0, 0);       // Arm committed despite a transport failure.
+  checkFailure(0, armWrite, 0);       // ESYN already clear at readback.
+  checkFailure(0, disarmWrite, arm);  // Test arm still live after disarm.
+  checkFailure(0, restoreClkde, 0x80);
 }
 
 void checkArmedEviUpdate(RV3032::Status (*start)(RV3032::RV3032&),
@@ -11910,6 +11986,8 @@ int main(int, char**) {
   RUN_TEST(test_hil_persistence_preserves_distinct_active_and_durable_c1);
   RUN_TEST(test_hil_persistence_rebind_preserves_busy_job);
   RUN_TEST(test_hil_persistence_failure_preserves_terminal_evidence);
+  RUN_TEST(test_hil_evi_snapshot_failure_or_existing_arm_preserves_evidence);
+  RUN_TEST(test_hil_evi_restoration_precedes_timestamp_reset_and_interrupt_enable);
   RUN_TEST(test_passive_lifecycle_and_explicit_probe_evidence);
   RUN_TEST(test_config_validation_is_zero_io_and_non_destructive);
   RUN_TEST(test_end_unconditionally_abandons_work_with_zero_io);

@@ -675,11 +675,11 @@ bool runEviRoundTrip() {
   bool eventInterrupt = false;
   status = gRtc.getEventInterruptEnabled(eventInterrupt);
   reportStatus("save EVI interrupt state", status);
-  if (!status.ok()) {
-    return false;
-  }
   if (originalEvi.synchronized) {
     skip("EVI round trip", "ESYN already armed, preserving one-shot and event evidence");
+    return false;
+  }
+  if (!status.ok()) {
     return false;
   }
 
@@ -734,19 +734,21 @@ bool runEviRoundTrip() {
       passed = false;
     }
   }
-  if (passed) {
+  // An acknowledged restore may have had no effect. Prove the policy is
+  // back before discarding event evidence or enabling interrupt signaling.
+  status = gRtc.getEviConfig(evi);
+  const bool restored = status.ok() && sameEvi(evi, originalEvi);
+  report("EVI restored", restored, &status);
+  if (passed && restored) {
     RV3032::Timestamp timestamp{};
     status = gRtc.readTimestamp(RV3032::TimestampSource::Evi, timestamp);
     reportStatus("read EVI timestamp", status);
     passed = status.ok() && run("reset EVI timestamp",
                                 gRtc.resetTimestamp(RV3032::TimestampSource::Evi));
   }
-  if (eventInterrupt) {
+  if (eventInterrupt && restored) {
     passed &= run("restore EVI interrupt", gRtc.setEventInterruptEnabled(true));
   }
-  status = gRtc.getEviConfig(evi);
-  const bool restored = status.ok() && sameEvi(evi, originalEvi);
-  report("EVI restored", restored, &status);
   bool enabled = false;
   status = gRtc.getEventInterruptEnabled(enabled);
   const bool interruptRestored = status.ok() && enabled == eventInterrupt;

@@ -141,7 +141,11 @@ the rising/high test arm so no rising edge can qualify through the 8 Hz
 filter (Application Manual §4.11.4). The harness saves the EVI settings
 and EIE, disables signaling as needed, and arms ESYN last.
 An existing arm skips the mutating subtest. A skip or failed setup preserves
-the EVI timestamp and EVF. The CLI runner's HIL-D009, HIL-D010 and intensive
+the EVI timestamp and EVF. The harness verifies the saved EVI settings
+before resetting the timestamp or re-enabling EIE. If restoration fails,
+inspect the reported EVI and interrupt state before reusing the fixture.
+
+The CLI runner's HIL-D009, HIL-D010 and intensive
 EVI changes require EIE=0 and ESYN clear before starting. A quiet input
 does not disarm ESYN. These steps require terminal success, including after
 the CLI accepts the command.

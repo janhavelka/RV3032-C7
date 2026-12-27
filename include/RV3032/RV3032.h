@@ -430,7 +430,7 @@ struct SettingsSnapshot {
   bool hasNowMsHook = false;                   ///< True when Config::nowMs is set
   bool hasWaitMsHook = false;                  ///< True when Config::waitMs is set
 
-  bool enableEepromWrites = false;             ///< Persistent EEPROM writes enabled
+  bool enableEepromWrites = false;             ///< Generic EEPROM writes enabled
   uint32_t eepromTimeoutMs = 0;                ///< Post-settle EEPROM busy-poll window
   bool eepromBusy = false;                     ///< True while generic persistence is active or queued
   Status eepromLastStatus = Status::Ok();      ///< Last EEPROM state-machine status
@@ -744,10 +744,11 @@ class RV3032 {
    * @param maxInstructions Maximum backend I2C instructions to execute
    * @param[out] instructionsUsed Number of I2C instructions attempted
    * @return NOT_INITIALIZED before begin(), BUSY while an ordinary job owns
-   *         the engine, IN_PROGRESS while generic work remains, otherwise the
-   *         cached terminal batch status (which may be OK or an earlier error).
-   * @note BUSY means poll the other surface with pollJob(). isEepromBusy()
-   *       may still be true for queued items; use isEepromPollable() to dispatch.
+   *         the engine, an item error on failure, IN_PROGRESS while work
+   *         continues, otherwise the cached terminal batch status.
+   * @note BUSY can also be a terminal item error if the EEPROM was busy
+   *       before a command. Select pollJob() with isOrdinaryJobBusy() and
+   *       pollEeprom()/tick() with isEepromPollable().
    * @note The method may use the full supplied budget. tick(now_ms) delegates
    *       with a budget of one instruction. A zero budget performs no I2C and
    *       returns the current progress or terminal status.

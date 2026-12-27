@@ -132,16 +132,14 @@ struct Config {
 
   /// @brief Enable explicit generic EEPROM persistence (default: false)
   /// @note This authorizes only configuration EEPROM C0..C5 and typed user
-  ///       EEPROM CB..EA. It never grants password-register authority. When
-  ///       true, supported EEPROM-backed config changes may queue persistence
-  ///       after an explicit typed setter.
-  ///       begin() never reads or mutates the device and never queues work.
-  ///       When false, config is RAM-only (faster, saves EEPROM wear) and may
-  ///       be replaced by the next POR, automatic date-increment, or software
-  ///       refresh from stored EEPROM.
-  ///       Typed setters that need read-modify-write return IN_PROGRESS and must
-  ///       first be advanced through pollJob(). Their resulting active bytes are
-  ///       then queued for tick()/pollEeprom() persistence.
+  ///       EEPROM CB..EA. It never grants password-register authority.
+  ///       When true, supported configuration setters can queue persistence
+  ///       for tick()/pollEeprom() as pollJob() advances the active update.
+  ///       When false, those setters change only active RAM. POR, automatic
+  ///       date-increment or software refresh can reload stored settings.
+  ///       Calling ensurePrimaryCellConfiguration() separately authorizes C0
+  ///       provisioning even when this flag is false. begin() performs no
+  ///       device access and never queues work.
   ///       Configuration EEPROM endurance is 10,000 writes at 3.0 V/25 C and
   ///       100 writes at 5.5 V/85 C. Compare before writing.
   bool enableEepromWrites = false;
