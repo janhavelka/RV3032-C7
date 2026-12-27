@@ -145,9 +145,11 @@ Arduino shell binds them to Wire and the native shell binds them to
 Use `isOrdinaryJobBusy()` and `isEepromPollable()` to select one polling
 surface per owner pass. `isJobBusy()` combines active work; `isEepromBusy()`
 also includes queued persistence that may be waiting for an ordinary job.
-Either poller's `BUSY` result means advance the other surface. While generic
-work owns the device, `getJobStatus()` reports `BUSY`, but completed typed
-`get*JobResult()` accessors retain the ordinary job's terminal status and report.
+`BUSY` can indicate the wrong poller or a guard that ended the admitted
+job. In the latter case, idle `pollJob()` and `getJobStatus()` keep returning
+that terminal result. Advance EEPROM only when `isEepromPollable()` is true.
+While generic work owns the device, `getJobStatus()` reports `BUSY`, and completed
+typed `get*JobResult()` accessors retain the ordinary job's terminal status and report.
 
 `waitMs` is optional for ordinary cooperative use. It is required only by the
 explicit synchronous primary-cell ensure operation. It must sleep/yield for at
@@ -424,13 +426,17 @@ Live reconfiguration uses explicit quiescence guards. The caller sequence is:
 disable interrupt -> consume/clear flag if appropriate -> configure -> enable
 ```
 
-Timer requires TIE=0, alarm updates require AIE=0, EVI updates/reset require
-EIE=0, and backup requires BSIE=0; a busy guard performs no write. EIE=0
-suppresses interrupt signaling but does not stop timestamp capture, so an edge
-can still occur during EVI configuration. This is vendor-recommended
-hardening, not proof that a concurrent physical event was reproduced safely.
-`setClkoutStopDelayEnabled()` is intentionally not EIE-guarded because CLKDE
-controls CLKOUT delay after I2C STOP rather than EVI capture.
+Timer requires TIE=0, alarm updates require AIE=0 and backup requires BSIE=0.
+Edge, debounce, overwrite, explicit synchronization and EVI timestamp reset
+require EIE=0. CLKOUT stop delay (CLKDE) accepts either EIE value. A set
+interrupt guard ends the job with `BUSY` even for a matching field.
+
+Under VDD, EIE=0 still allows capture and consumption of the ESYN one-shot.
+After the applicable interrupt guard passes, an armed ESYN makes an edge,
+debounce or CLKDE change finish with `BUSY` and a matching request with
+`OK`, both without writing. Let the event consume the arm or explicitly
+cancel it with `setEventSynchronizationEnabled(false)` when appropriate.
+Submit a fresh change, then arm last before restoring EIE.
 
 ## Primary-cell configuration
 

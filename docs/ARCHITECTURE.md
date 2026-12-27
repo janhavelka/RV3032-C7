@@ -171,13 +171,20 @@ safe default applies when setting nonzero TCM over an enabled BSM; explicit
 intent uses `setTrickleChargeModeWithChargePolicy()`.
 
 Live register reconfiguration uses explicit read-only quiescence guards. Timer
-requires TIE=0, alarm updates AIE=0, EVI updates and EVI timestamp reset EIE=0,
-and backup BSIE=0. A set guard returns `BUSY` before mutation. Applications use
+requires TIE=0, alarm updates AIE=0 and backup BSIE=0. Edge, debounce,
+overwrite, synchronization and EVI timestamp reset require EIE=0.
+A set guard ends the job with `BUSY` before mutation. Applications use
 `disable interrupt -> consume/clear flag if appropriate -> configure ->
-enable`; the driver does not silently toggle or restore interrupt policy. EIE=0
-suppresses signaling but does not stop timestamp capture, so this is
-vendor-recommended hardening rather than proof against a concurrent physical
-edge. CLKDE is not EIE-guarded because it controls CLKOUT delay after I2C STOP.
+enable`. CLKDE controls CLKOUT delay after I2C STOP and accepts either EIE value.
+
+Under VDD an event can consume ESYN between the register read and write
+even with EIE=0. For edge, debounce and CLKDE, the masked read therefore
+finishes the job immediately if ESYN is armed. Matching fields return `OK`
+and changes return `BUSY`, both without a write. Only explicit synchronization
+requests include ESYN in their update masks. Let an event consume the arm or
+explicitly disarm with EIE clear, submit fresh changes, then arm last before
+restoring EIE. A terminal guard result is cached. Use `isOrdinaryJobBusy()`
+and `isEepromPollable()` to determine which work can advance.
 
 UIE represents update-event enable. UIE=0 produces neither new UF nor the INT
 event and therefore provides no UF-polling-only mode. Periodic reconfiguration
@@ -313,8 +320,10 @@ the same after exact access-state proof. Cleanup failure cancels the remaining
 queue only when safe C0/Control 1 state is unproven.
 
 The final cleanup reserve is derived as
-`250 ms + 6 * i2cTimeoutMs + 10 ms`. A write-one cutoff additionally reserves
-the 10 ms write settle, the configured EEbusy window, twelve fixed proof
+`250 ms + 6 * i2cTimeoutMs + 10 ms`. The final interval covers worst-case
+Level backup activation after cleanup (Application Manual §§4.2.2–4.2.3).
+A write-one cutoff independently reserves the 10 ms command settle before
+checking EEbusy (§4.6.7), the configured EEbusy window, twelve fixed proof
 callbacks, two 25 ms READ_ONE poll windows, and that complete final cleanup.
 This prevents a dispatched wear-limited command from being stranded mid-proof.
 Direct read/write admission also includes both 1 ms comparison waits and a

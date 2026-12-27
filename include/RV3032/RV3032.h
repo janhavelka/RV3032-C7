@@ -795,9 +795,10 @@ class RV3032 {
    * @return IN_PROGRESS while an ordinary job is active, BUSY while an active
    *         generic EEPROM item owns its separate polling surface, otherwise
    *         the last terminal ordinary-job status.
-   * @note BUSY describes current ownership. Completed typed get*JobResult()
-   *       accessors still return their real terminal Status and saved report
-   *       while generic EEPROM work runs; their evidence is not overwritten.
+   * @note BUSY can also be the cached terminal result of a guard refusal.
+   *       Use isOrdinaryJobBusy() and isEepromPollable() to select work.
+   *       Completed typed get*JobResult() accessors retain their terminal
+   *       Status and saved report while generic EEPROM work runs.
    */
   Status getJobStatus() const;
 
@@ -895,8 +896,9 @@ class RV3032 {
    *         unqualified timeout.
    * @note A zero budget performs no I2C and returns the current progress or
    *       terminal status.
-   * @note BUSY means poll the other surface with pollEeprom()/tick(). Select
-   *       this method with isOrdinaryJobBusy(), not the combined isJobBusy().
+   * @note A guard can end the job with BUSY, cached until the next job.
+   *       Choose pollJob() with isOrdinaryJobBusy() and pollEeprom()/tick()
+   *       with isEepromPollable(). BUSY alone does not imply EEPROM work.
    * @warning If INTERNAL_STATE_ERROR follows an already-issued staged
    *          mutation and no existing reconciliation path applies, the final
    *          hardware state is unverified. Reinspect and reinitialize the
@@ -1675,12 +1677,10 @@ class RV3032 {
    * 
    * @param rising true for rising edge, false for falling edge
    * @return IN_PROGRESS when admitted; pollJob() returns the terminal result.
-   * @note Requires EIE=0. Use this caller sequence: disable interrupt ->
-   *       consume/clear flag if appropriate -> configure -> enable.
-   *       EIE=0 suppresses signaling but does not stop timestamp capture, so
-   *       an external edge can still occur during configuration. This is
-   *       vendor-recommended hardening, not physically reproduced-fault proof.
-   *       Active-only; no EEPROM is involved.
+   * @note EIE=1 ends the job with BUSY even if the edge matches. With EIE=0
+   *       and ESYN armed, a change returns BUSY and a match returns OK,
+   *       both without writing. Configure before arming via
+   *       setEventSynchronizationEnabled(). Active only.
    */
   Status setEviEdge(bool rising);
 
@@ -1689,12 +1689,10 @@ class RV3032 {
    * 
    * @param debounce Debounce filter setting
    * @return IN_PROGRESS when admitted; pollJob() returns the terminal result.
-   * @note Requires EIE=0. Use this caller sequence: disable interrupt ->
-   *       consume/clear flag if appropriate -> configure -> enable.
-   *       EIE=0 suppresses signaling but does not stop timestamp capture, so
-   *       an external edge can still occur during configuration. This is
-   *       vendor-recommended hardening, not physically reproduced-fault proof.
-   *       Active-only; no EEPROM is involved.
+   * @note EIE=1 ends the job with BUSY even if the filter matches. With EIE=0
+   *       and ESYN armed, a change returns BUSY and a match returns OK,
+   *       both without writing. Configure before arming via
+   *       setEventSynchronizationEnabled(). Active only.
    */
   Status setEviDebounce(EviDebounce debounce);
 
@@ -1735,17 +1733,22 @@ class RV3032 {
    */
   Status clearEventFlag(); ///< Active-only Status W0C operation.
   /**
-   * @brief Cooperatively set event-input synchronization.
-   * @note Requires EIE=0. Use this caller sequence: disable interrupt ->
-   *       consume/clear flag if appropriate -> configure -> enable. EIE=0
-   *       suppresses signaling but does not stop timestamp capture, so an
-   *       external edge can still occur. This is vendor-recommended
-   *       hardening, not physically reproduced-fault proof.
+   * @brief Explicitly arm or cancel one-shot event synchronization (ESYN).
+   * @return IN_PROGRESS when admitted. pollJob() ends with BUSY if EIE=1.
+   * @note Under VDD a qualifying event consumes the arm even with EIE=0.
+   *       Disable EIE, allow consumption or explicitly cancel an existing
+   *       arm if appropriate, then submit fresh configuration requests.
+   *       Arm last before restoring EIE. A quiet input leaves ESYN armed.
    */
   Status setEventSynchronizationEnabled(bool enabled); ///< Active-only ESYN arm/disarm.
   /** @brief Read event-input synchronization enable (ESYN). */
   Status getEventSynchronizationEnabled(bool& enabled);
-  /** @brief Cooperatively enable CLKOUT switch-off delay after I2C STOP. */
+  /**
+   * @brief Cooperatively enable CLKOUT switch-off delay after I2C STOP.
+   * @return IN_PROGRESS when admitted. With ESYN armed, pollJob() returns
+   *         BUSY for a change or OK for a match, both without writing.
+   * @note Either EIE value is allowed. Set CLKDE before arming ESYN.
+   */
   Status setClkoutStopDelayEnabled(bool enabled); ///< Active-only EVI CLKDE update.
   /** @brief Read CLKOUT switch-off delay enable (CLKDE). */
   Status getClkoutStopDelayEnabled(bool& enabled);

@@ -202,9 +202,16 @@ LOW in VBACKUP regardless of the selected frequency.
 
 Before live reconfiguration, the application owner uses `disable interrupt ->
 consume/clear flag if appropriate -> configure -> enable`. The corresponding
-TIE/AIE/EIE/BSIE guard returns `BUSY` without mutation. EIE=0 does not stop EVI
-timestamp capture. UIE=0 suppresses both new UF and the INT event; it is not a
-UF-polling-only mode.
+TIE/AIE/EIE/BSIE guard ends the job with `BUSY` without mutation. UIE=0
+suppresses both new UF and the INT event.
+
+Edge, debounce and explicit ESYN updates require EIE=0. CLKDE accepts either
+EIE value. After that check, an armed ESYN makes an edge, debounce or CLKDE
+change finish with `BUSY`, or `OK` for a match, without a write. An event
+can still consume ESYN with EIE=0 under VDD. Allow consumption or explicitly
+disarm, then submit fresh changes and arm last before restoring EIE. Select
+work with `isOrdinaryJobBusy()` and `isEepromPollable()` because `BUSY` can
+remain cached after the job ends.
 
 The synchronous primary-cell ensure is a deliberate startup-only boundary. Run
 it in the serialized I2C owner, with no pending job or persistence work. Its
@@ -222,7 +229,7 @@ rechecks the clock after each wake.
 - Map all failures to `RV3032::Status` and honor the supplied timeout.
 - Do not add bus recovery, retry, driver installation, or logging to the core.
 - Do not treat `OFFLINE` as an admission block.
-- Keep EEPROM writes disabled unless the product explicitly owns an endurance
+- Keep generic EEPROM writes disabled unless the product explicitly owns an endurance
   policy and regularly polls the cooperative engine. That authority covers
   only configuration C0..C5 and typed user EEPROM CB..EA.
 - Preserve separate persistent `operationStatus`, `cleanupStatus`, durable

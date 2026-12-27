@@ -52,8 +52,14 @@ enable are in Control 1.
 External-event ET=`00` detects the selected edge only; ET=`01/10/11` also
 samples the selected high/low level at 256/64/8 Hz. EHL selects rising/high or
 falling/low. Synchronization and CLKOUT stop-delay enable are also in EVI
-Control and have typed set/get coverage. ESYN arms one event to reset the
-hundredths/prescaler chain and then self-clears. Event and low/high-temperature timestamp blocks have
+Control (`0x15`). Under VDD, a qualifying event clears ESYN and resets the
+hundredths and 4096 Hz through 1 Hz prescaler stages when ESYN is armed,
+even when EIE suppresses interrupt signaling. Writing the sampled ESYN=1
+back after consumption would arm another event. EVI is
+disabled on VBACKUP (Application Manual Rev. 1.3, May 2023, §§3.12, 4.11,
+4.17.1 and 4.21.3).
+
+Event and low/high-temperature timestamp blocks have
 different layouts; the typed source selects the exact burst and decoder.
 Timestamp reset is a cooperative control-register mutation. TLow/THigh reset
 also clears TLF/THF. EVR may read back set, so a repeated EVI reset emits a
@@ -69,12 +75,15 @@ reset under either interpretation; only an intentional EVI reset writes EVR=1.
 Live reconfiguration follows the vendor interrupt-quiescence sequence:
 `disable interrupt -> consume/clear flag if appropriate -> configure ->
 enable`. Timer configuration requires TIE=0, alarm register changes AIE=0,
-EVI changes and EVI timestamp reset EIE=0, and backup-mode changes BSIE=0.
-A set guard returns `BUSY` before mutation. EIE=0 suppresses signaling but does
-not stop timestamp capture, so an external edge may still occur during EVI
-configuration. This is vendor-recommended hardening, not proof against a
-physically reproduced concurrent event. CLKDE is intentionally not EIE-guarded;
-it controls CLKOUT delay after I2C STOP rather than capture.
+and backup-mode changes BSIE=0. Edge, debounce, synchronization, overwrite
+and EVI timestamp reset require EIE=0. A set guard returns `BUSY` before
+mutation, even on a match. CLKDE accepts either EIE value.
+
+After those guards, a sampled ESYN=1 ends edge, debounce and CLKDE requests
+without writing. A change returns `BUSY` and a match returns `OK`. A quiet
+input alone leaves ESYN armed. Wait for consumption or deliberately disarm
+with EIE clear, submit a fresh change and arm last before restoring EIE.
+Overwrite and EVR use Time Stamp Control (`0x13`) separately.
 
 ## Status side effects
 

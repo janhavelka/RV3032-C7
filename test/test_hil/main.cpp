@@ -664,46 +664,98 @@ void runClockCalibrationTemperatureTests() {
          &status);
 }
 
-void runEviControlAndStatusTests() {
+// Requires a quiet EVI input. Only a successful test may later clear EVF.
+bool runEviRoundTrip() {
   RV3032::EviConfig originalEvi{};
   RV3032::Status status = gRtc.getEviConfig(originalEvi);
   reportStatus("save EVI configuration", status);
+  if (!status.ok()) {
+    return false;
+  }
   bool eventInterrupt = false;
-  reportStatus("save EVI interrupt state",
-               gRtc.getEventInterruptEnabled(eventInterrupt));
-  reportStatus("disable EVI interrupt",
-               completeJob(gRtc.setEventInterruptEnabled(false)));
-  reportStatus("set EVI rising edge", completeJob(gRtc.setEviEdge(true)));
-  reportStatus("set EVI 8 Hz debounce",
-               completeJob(gRtc.setEviDebounce(RV3032::EviDebounce::Hz8)));
-  reportStatus("enable EVI overwrite",
-               completeJob(gRtc.setEviOverwrite(true)));
-  reportStatus("enable EVI synchronization",
-               completeJob(gRtc.setEventSynchronizationEnabled(true)));
-  reportStatus("enable CLKOUT stop delay",
-               completeJob(gRtc.setClkoutStopDelayEnabled(true)));
+  status = gRtc.getEventInterruptEnabled(eventInterrupt);
+  reportStatus("save EVI interrupt state", status);
+  if (!status.ok()) {
+    return false;
+  }
+  if (originalEvi.synchronized) {
+    skip("EVI round trip", "ESYN already armed, preserving one-shot and event evidence");
+    return false;
+  }
+
+  auto run = [](const char* name, RV3032::Status admission) {
+    const auto result = completeJob(admission);
+    reportStatus(name, result);
+    return result.ok();
+  };
+  const bool interruptOff = !eventInterrupt ||
+      run("disable EVI interrupt", gRtc.setEventInterruptEnabled(false));
+  const bool configured = interruptOff &&
+      run("set EVI rising edge", gRtc.setEviEdge(true)) &&
+      run("set EVI 8 Hz debounce", gRtc.setEviDebounce(RV3032::EviDebounce::Hz8)) &&
+      run("enable EVI overwrite", gRtc.setEviOverwrite(true)) &&
+      run("enable CLKOUT stop delay", gRtc.setClkoutStopDelayEnabled(true));
+
   RV3032::EviConfig evi{};
+  bool passed = false;
+  if (configured && run("arm EVI synchronization",
+                        gRtc.setEventSynchronizationEnabled(true))) {
+    status = gRtc.getEviConfig(evi);
+    passed = status.ok() && evi.rising && evi.debounce == RV3032::EviDebounce::Hz8 &&
+             evi.overwrite && evi.synchronized && evi.clkoutStopDelay;
+    report("EVI complete round trip", passed, &status);
+  }
+
+  // Even a failed arm may have committed. Never replay it or restore a
+  // sampled one-shot. Check the actual state before undoing partial setup.
+  if (configured && !run("disarm test synchronization",
+                          gRtc.setEventSynchronizationEnabled(false))) {
+    passed = false;
+  }
+  if (interruptOff) {
+    status = gRtc.getEviConfig(evi);
+    const bool safe = status.ok() && !evi.synchronized;
+    report("verify EVI disarmed before restoration", safe, &status);
+    if (safe) {
+      if (evi.rising != originalEvi.rising) {
+        passed &= run("restore EVI edge", gRtc.setEviEdge(originalEvi.rising));
+      }
+      if (evi.debounce != originalEvi.debounce) {
+        passed &= run("restore EVI debounce", gRtc.setEviDebounce(originalEvi.debounce));
+      }
+      if (evi.overwrite != originalEvi.overwrite) {
+        passed &= run("restore EVI overwrite", gRtc.setEviOverwrite(originalEvi.overwrite));
+      }
+      if (evi.clkoutStopDelay != originalEvi.clkoutStopDelay) {
+        passed &= run("restore CLKOUT stop delay",
+                      gRtc.setClkoutStopDelayEnabled(originalEvi.clkoutStopDelay));
+      }
+    } else {
+      passed = false;
+    }
+  }
+  if (passed) {
+    RV3032::Timestamp timestamp{};
+    status = gRtc.readTimestamp(RV3032::TimestampSource::Evi, timestamp);
+    reportStatus("read EVI timestamp", status);
+    passed = status.ok() && run("reset EVI timestamp",
+                                gRtc.resetTimestamp(RV3032::TimestampSource::Evi));
+  }
+  if (eventInterrupt) {
+    passed &= run("restore EVI interrupt", gRtc.setEventInterruptEnabled(true));
+  }
   status = gRtc.getEviConfig(evi);
-  report("EVI complete round trip",
-         status.ok() && evi.rising && evi.debounce == RV3032::EviDebounce::Hz8 &&
-             evi.overwrite && evi.synchronized && evi.clkoutStopDelay,
-         &status);
-  reportStatus("restore EVI edge",
-               completeJob(gRtc.setEviEdge(originalEvi.rising)));
-  reportStatus("restore EVI debounce",
-               completeJob(gRtc.setEviDebounce(originalEvi.debounce)));
-  reportStatus("restore EVI overwrite",
-               completeJob(gRtc.setEviOverwrite(originalEvi.overwrite)));
-  reportStatus("restore EVI synchronization",
-               completeJob(gRtc.setEventSynchronizationEnabled(
-                   originalEvi.synchronized)));
-  reportStatus("restore CLKOUT stop delay",
-               completeJob(gRtc.setClkoutStopDelayEnabled(
-                   originalEvi.clkoutStopDelay)));
-  reportStatus("restore EVI interrupt",
-               completeJob(gRtc.setEventInterruptEnabled(eventInterrupt)));
-  status = gRtc.getEviConfig(evi);
-  report("EVI restored", status.ok() && sameEvi(evi, originalEvi), &status);
+  const bool restored = status.ok() && sameEvi(evi, originalEvi);
+  report("EVI restored", restored, &status);
+  bool enabled = false;
+  status = gRtc.getEventInterruptEnabled(enabled);
+  const bool interruptRestored = status.ok() && enabled == eventInterrupt;
+  report("EVI interrupt restored", interruptRestored, &status);
+  return passed && restored && interruptRestored;
+}
+
+void runEviControlAndStatusTests() {
+  const bool clearEvent = runEviRoundTrip();
 
   bool originalGp0 = false;
   bool originalGp1 = false;
@@ -714,7 +766,7 @@ void runEviControlAndStatusTests() {
                                                       !originalGp1)));
   bool gp0 = originalGp0;
   bool gp1 = originalGp1;
-  status = gRtc.getGeneralPurposeBits(gp0, gp1);
+  RV3032::Status status = gRtc.getGeneralPurposeBits(gp0, gp1);
   report("general-purpose bits round trip",
          status.ok() && gp0 == !originalGp0 && gp1 == !originalGp1, &status);
   reportStatus("restore general-purpose bits",
@@ -739,15 +791,12 @@ void runEviControlAndStatusTests() {
                gRtc.readTimestamp(RV3032::TimestampSource::TLow, timestamp));
   reportStatus("read temperature-high timestamp",
                gRtc.readTimestamp(RV3032::TimestampSource::THigh, timestamp));
-  reportStatus("read EVI timestamp",
-               gRtc.readTimestamp(RV3032::TimestampSource::Evi, timestamp));
-  reportStatus("reset EVI timestamp",
-               completeJob(gRtc.resetTimestamp(RV3032::TimestampSource::Evi)));
 
   reportStatus("clear both temperature flags",
                completeJob(gRtc.clearTemperatureFlags()));
-  reportStatus("guarded clear event/alarm/timer/update flags",
-               completeJob(gRtc.clearStatus(0x3CU)));
+  reportStatus(clearEvent ? "guarded clear event/alarm/timer/update flags"
+                          : "guarded clear alarm/timer/update flags",
+               completeJob(gRtc.clearStatus(clearEvent ? 0x3CU : 0x38U)));
   reportStatus("clear backup-switch flag",
                completeJob(gRtc.clearBackupSwitchFlag()));
   reportStatus("clear EEPROM error flag",

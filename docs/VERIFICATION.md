@@ -136,6 +136,16 @@ flash, 8 MB octal PSRAM). Example defaults are SDA GPIO8, SCL GPIO9, and 400 kHz
 verify the actual board connections and select serial ports on the command
 line. Board configuration belongs to the application, not the library.
 
+Keep EVI quiet throughout the autonomous round trip. Hold it low during
+the rising/high test arm so no rising edge can qualify through the 8 Hz
+filter (Application Manual §4.11.4). The harness saves the EVI settings
+and EIE, disables signaling as needed, and arms ESYN last.
+An existing arm skips the mutating subtest. A skip or failed setup preserves
+the EVI timestamp and EVF. The CLI runner's HIL-D009, HIL-D010 and intensive
+EVI changes require EIE=0 and ESYN clear before starting. A quiet input
+does not disarm ESYN. These steps require terminal success, including after
+the CLI accepts the command.
+
 The two-cycle harness accepts `stage` and `status`, not the bring-up CLI
 command set. It stores its phase record and original configuration in user
 RAM bytes 8..15. After `stage`, it resumes verification/restoration on boot

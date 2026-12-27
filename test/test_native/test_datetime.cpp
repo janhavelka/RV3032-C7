@@ -5023,6 +5023,182 @@ void test_clkout_factory_defaults_and_persistence_contract() {
   }
 }
 
+void checkArmedEviUpdate(RV3032::Status (*start)(RV3032::RV3032&),
+                         uint8_t reads, RV3032::Err expected, uint8_t disarmedValue) {
+  using namespace RV3032::cmd;
+  for (bool consume : {true, false}) {
+    FakeRv3032 fake;
+    RV3032::RV3032 rtc;
+    TEST_ASSERT_TRUE(rtc.begin(fake.config(true)).ok());
+    TEST_ASSERT_TRUE(rtc.setEventSynchronizationEnabled(true).inProgress());
+    TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
+    TEST_ASSERT_EQUAL_HEX8(0x01, fake.direct[REG_EVI_CONTROL]);
+    const uint32_t before = fake.callbackCount;
+    const size_t writes = countWritesTo(fake, REG_EVI_CONTROL);
+    TEST_ASSERT_TRUE(start(rtc).inProgress());
+    uint8_t used = 99;
+    TEST_ASSERT_TRUE(rtc.pollJob(fake.nowMs, 0, used).inProgress());
+    TEST_ASSERT_EQUAL_UINT8(0, used);
+    TEST_ASSERT_EQUAL_UINT32(before, fake.callbackCount);
+    if (reads == 2) {
+      TEST_ASSERT_TRUE(rtc.pollJob(fake.nowMs, 1, used).inProgress());
+      TEST_ASSERT_EQUAL_UINT8(1, used);
+      TEST_ASSERT_EQUAL_HEX8(REG_CONTROL2, fake.log[before].reg);
+      TEST_ASSERT_FALSE(fake.log[before].write);
+    }
+    const auto result = rtc.pollJob(fake.nowMs, 1, used);
+    TEST_ASSERT_EQUAL_UINT8(1, used);
+    TEST_ASSERT_EQUAL_UINT32(before + reads, fake.callbackCount);
+    const auto& sample = fake.log[fake.logCount - 1];
+    TEST_ASSERT_FALSE(sample.write);
+    TEST_ASSERT_EQUAL_HEX8(REG_EVI_CONTROL, sample.reg);
+    TEST_ASSERT_EQUAL_HEX8(0x01, sample.data[0]);
+
+    // Model an event just after sampling. A stale queued write would re-arm it.
+    if (consume) {
+      fake.direct[REG_EVI_CONTROL] &= ~(1u << EVI_ESYN_BIT);
+    }
+    if (result.inProgress()) {
+      (void)pollJobToCompletion(rtc, fake, 1, 3);
+    }
+    TEST_ASSERT_EQUAL_HEX8(consume ? 0x00 : 0x01, fake.direct[REG_EVI_CONTROL]);
+    TEST_ASSERT_EQUAL_UINT32(writes, countWritesTo(fake, REG_EVI_CONTROL));
+    TEST_ASSERT_TRUE(result.is(expected));
+    TEST_ASSERT_FALSE(rtc.isOrdinaryJobBusy());
+    TEST_ASSERT_FALSE(rtc.isEepromBusy());
+    TEST_ASSERT_TRUE(rtc.getJobStatus().is(expected));
+    TEST_ASSERT_TRUE(rtc.pollJob(fake.nowMs, 4, used).is(expected));
+    TEST_ASSERT_EQUAL_UINT8(0, used);
+    TEST_ASSERT_EQUAL_UINT32(before + reads, fake.callbackCount);
+    TEST_ASSERT_EQUAL_UINT32(fake.callbackCount, rtc.totalSuccess());
+    TEST_ASSERT_EQUAL_UINT32(0, rtc.totalFailures());
+
+    if (!consume) {
+      TEST_ASSERT_TRUE(rtc.setEventSynchronizationEnabled(false).inProgress());
+      TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
+    }
+    TEST_ASSERT_TRUE(start(rtc).inProgress());
+    TEST_ASSERT_TRUE(rtc.pollJob(fake.nowMs, 4, used).ok());
+    TEST_ASSERT_EQUAL_UINT8(reads + 1, used);
+    TEST_ASSERT_TRUE(fake.log[fake.logCount - 1].write);
+    TEST_ASSERT_EQUAL_HEX8(disarmedValue, fake.log[fake.logCount - 1].data[0]);
+    TEST_ASSERT_EQUAL_HEX8(disarmedValue, fake.direct[REG_EVI_CONTROL]);
+  }
+}
+
+void test_clkde_does_not_replay_esyn() {
+  checkArmedEviUpdate([](RV3032::RV3032& rtc) {
+    return rtc.setClkoutStopDelayEnabled(true);
+  }, 1, RV3032::Err::BUSY, 0x80);
+}
+
+void test_edge_does_not_replay_esyn() {
+  checkArmedEviUpdate([](RV3032::RV3032& rtc) {
+    return rtc.setEviEdge(true);
+  }, 2, RV3032::Err::BUSY, 0x40);
+}
+
+void test_debounce_does_not_replay_esyn() {
+  checkArmedEviUpdate([](RV3032::RV3032& rtc) {
+    return rtc.setEviDebounce(RV3032::EviDebounce::Hz64);
+  }, 2, RV3032::Err::BUSY, 0x20);
+}
+
+void test_unchanged_clkde_does_not_replay_esyn() {
+  checkArmedEviUpdate([](RV3032::RV3032& rtc) {
+    return rtc.setClkoutStopDelayEnabled(false);
+  }, 1, RV3032::Err::OK, 0x00);
+}
+
+void test_armed_evi_guards_and_masked_updates_in_one_poll() {
+  using namespace RV3032::cmd;
+  using RV3032::Err;
+  using RV3032::EviDebounce;
+  FakeRv3032 fake;
+  RV3032::RV3032 rtc;
+  TEST_ASSERT_TRUE(rtc.begin(fake.config(true)).ok());
+  // All implemented neighbors set except ET=2. Reserved bits read high.
+  fake.direct[REG_EVI_CONTROL] = 0xEF;
+  auto check = [&](RV3032::Status admission, Err expected, uint8_t callbacks) {
+    TEST_ASSERT_TRUE(admission.inProgress());
+    const uint32_t before = fake.callbackCount;
+    uint8_t used = 0;
+    TEST_ASSERT_TRUE(rtc.pollJob(fake.nowMs, 4, used).is(expected));
+    TEST_ASSERT_EQUAL_UINT8(callbacks, used);
+    TEST_ASSERT_EQUAL_UINT32(before + callbacks, fake.callbackCount);
+    TEST_ASSERT_FALSE(rtc.isOrdinaryJobBusy());
+    TEST_ASSERT_FALSE(rtc.isEepromBusy());
+    TEST_ASSERT_TRUE(rtc.getJobStatus().is(expected));
+  };
+  for (bool eie : {true, false}) {
+    fake.direct[REG_CONTROL2] = eie ? (1u << CTRL2_EIE_BIT) : 0;
+    check(rtc.setEviEdge(true), eie ? Err::BUSY : Err::OK, eie ? 1 : 2);
+    check(rtc.setEviDebounce(EviDebounce::Hz64),
+          eie ? Err::BUSY : Err::OK, eie ? 1 : 2);
+    check(rtc.setEviEdge(false), Err::BUSY, eie ? 1 : 2);
+    check(rtc.setEviDebounce(EviDebounce::None), Err::BUSY, eie ? 1 : 2);
+    check(rtc.setClkoutStopDelayEnabled(true), Err::OK, 1);
+    check(rtc.setClkoutStopDelayEnabled(false), Err::BUSY, 1);
+    if (eie) {
+      check(rtc.setEventSynchronizationEnabled(true), Err::BUSY, 1);
+      check(rtc.setEventSynchronizationEnabled(false), Err::BUSY, 1);
+    }
+  }
+  check(rtc.setEviOverwrite(true), Err::OK, 3);
+  TEST_ASSERT_EQUAL_UINT32(1, countWritesTo(fake, REG_TS_CONTROL));
+  TEST_ASSERT_EQUAL_HEX8(1u << TS_EVI_OVERWRITE_BIT, fake.direct[REG_TS_CONTROL]);
+  TEST_ASSERT_EQUAL_UINT32(0, countWritesTo(fake, REG_EVI_CONTROL));
+  TEST_ASSERT_EQUAL_HEX8(0xEF, fake.direct[REG_EVI_CONTROL]);
+
+  // Assert the payload before the fake masks reserved bits on the chip.
+  check(rtc.setEventSynchronizationEnabled(true), Err::OK, 3);
+  TEST_ASSERT_EQUAL_HEX8(0xE1, fake.log[fake.logCount - 1].data[0]);
+  check(rtc.setEventSynchronizationEnabled(false), Err::OK, 3);
+  TEST_ASSERT_EQUAL_HEX8(0xE0, fake.log[fake.logCount - 1].data[0]);
+  check(rtc.setEviEdge(false), Err::OK, 3);
+  TEST_ASSERT_EQUAL_HEX8(0xA0, fake.log[fake.logCount - 1].data[0]);
+  check(rtc.setEviDebounce(EviDebounce::Hz256), Err::OK, 3);
+  TEST_ASSERT_EQUAL_HEX8(0x90, fake.log[fake.logCount - 1].data[0]);
+  fake.direct[REG_CONTROL2] = 1u << CTRL2_EIE_BIT;
+  check(rtc.setClkoutStopDelayEnabled(false), Err::OK, 2);
+  TEST_ASSERT_EQUAL_HEX8(0x10, fake.log[fake.logCount - 1].data[0]);
+  TEST_ASSERT_EQUAL_UINT32(5, countWritesTo(fake, REG_EVI_CONTROL));
+}
+
+void test_evi_update_transport_failures_and_guard_health() {
+  using namespace RV3032::cmd;
+  for (uint32_t fault = 1; fault <= 3; ++fault) {
+    FakeRv3032 fake;
+    RV3032::RV3032 rtc;
+    TEST_ASSERT_TRUE(rtc.begin(fake.config(true)).ok());
+    fake.direct[REG_EVI_CONTROL] = 0xA0;
+    fake.failOrdinal = fault;
+    fake.failWriteAfterCommit = true;
+    TEST_ASSERT_TRUE(rtc.setEviEdge(true).inProgress());
+    uint8_t used = 0;
+    const auto result = rtc.pollJob(fake.nowMs, 4, used);
+    TEST_ASSERT_TRUE(result.is(RV3032::Err::I2C_BUS));
+    TEST_ASSERT_EQUAL_INT32(fault, result.detail);
+    TEST_ASSERT_EQUAL_UINT8(fault, used);
+    TEST_ASSERT_TRUE(rtc.pollJob(fake.nowMs, 4, used).is(result.code));
+    TEST_ASSERT_EQUAL_UINT8(0, used);
+    TEST_ASSERT_EQUAL_UINT32(fault, fake.callbackCount);
+    TEST_ASSERT_EQUAL_UINT32(fault == 3 ? 1 : 0, countWritesTo(fake, REG_EVI_CONTROL));
+    TEST_ASSERT_EQUAL_HEX8(fault == 3 ? 0xE0 : 0xA0, fake.direct[REG_EVI_CONTROL]);
+    TEST_ASSERT_EQUAL_UINT32(1, rtc.consecutiveFailures());
+
+    fake.direct[REG_EVI_CONTROL] = 0xA1;
+    TEST_ASSERT_TRUE(rtc.setEviEdge(true).inProgress());
+    TEST_ASSERT_TRUE(rtc.pollJob(fake.nowMs, 4, used).is(RV3032::Err::BUSY));
+    TEST_ASSERT_EQUAL_UINT8(2, used);
+    TEST_ASSERT_EQUAL_UINT32(fault + 2, fake.callbackCount);
+    TEST_ASSERT_EQUAL_UINT32(fault + 1, rtc.totalSuccess());
+    TEST_ASSERT_EQUAL_UINT32(1, rtc.totalFailures());
+    TEST_ASSERT_EQUAL_UINT32(0, rtc.consecutiveFailures());
+    TEST_ASSERT_FALSE(rtc.isEepromBusy());
+  }
+}
+
 void test_clkout_offset_temperature_and_event_round_trips() {
   FakeRv3032 fake;
   fake.activeConfig[1] = 0xC0;
@@ -5270,9 +5446,9 @@ void test_clkout_offset_temperature_and_event_round_trips() {
   TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
   TEST_ASSERT_TRUE(rtc.setEviOverwrite(true).inProgress());
   TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
-  TEST_ASSERT_TRUE(rtc.setEventSynchronizationEnabled(true).inProgress());
-  TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
   TEST_ASSERT_TRUE(rtc.setClkoutStopDelayEnabled(true).inProgress());
+  TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
+  TEST_ASSERT_TRUE(rtc.setEventSynchronizationEnabled(true).inProgress());
   TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
   TEST_ASSERT_TRUE(rtc.setEventInterruptEnabled(true).inProgress());
   TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
@@ -5282,6 +5458,8 @@ void test_clkout_offset_temperature_and_event_round_trips() {
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(RV3032::EviDebounce::Hz64),
                           static_cast<uint8_t>(event.debounce));
   TEST_ASSERT_TRUE(event.overwrite);
+  TEST_ASSERT_TRUE(event.synchronized);
+  TEST_ASSERT_TRUE(event.clkoutStopDelay);
   bool enabled = false;
   TEST_ASSERT_TRUE(rtc.getEventInterruptEnabled(enabled).ok());
   TEST_ASSERT_TRUE(enabled);
@@ -7100,9 +7278,9 @@ void test_typed_vendor_controls_and_fake_register_semantics() {
   TEST_ASSERT_TRUE(rtc.getVoltageLowInterruptEnabled(enabled).ok());
   TEST_ASSERT_TRUE(enabled);
 
-  TEST_ASSERT_TRUE(rtc.setEventSynchronizationEnabled(true).inProgress());
-  TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
   TEST_ASSERT_TRUE(rtc.setClkoutStopDelayEnabled(true).inProgress());
+  TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
+  TEST_ASSERT_TRUE(rtc.setEventSynchronizationEnabled(true).inProgress());
   TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
   RV3032::EviConfig evi{};
   TEST_ASSERT_TRUE(rtc.getEviConfig(evi).ok());
@@ -10765,6 +10943,20 @@ void test_cli_command_transcripts_and_callback_counts() {
   }
 }
 
+void test_cli_armed_evi_change_returns_terminal_busy_and_prompt() {
+  FakeRv3032 fake;
+  fake.direct[RV3032::cmd::REG_EVI_CONTROL] = 0x01;
+  runCharacterizationInput(fake, "evi edge 1");
+  TEST_ASSERT_EQUAL_STRING(
+      "\033[36m[I]\033[0m EVI edge rising accepted\n"
+      "\033[31m[E]\033[0m EVI edge terminal status: BUSY (detail=0, message=ESYN is armed)\n"
+      "> ", Serial.output().c_str());
+  TEST_ASSERT_EQUAL_UINT32(2, fake.callbackCount);
+  TEST_ASSERT_EQUAL_UINT32(0, countWritesTo(fake, RV3032::cmd::REG_EVI_CONTROL));
+  TEST_ASSERT_FALSE(g_rtc.isOrdinaryJobBusy());
+  TEST_ASSERT_FALSE(g_rtc.isEepromBusy());
+}
+
 void test_phase3_cli_invalid_mutating_commands_are_zero_io() {
   FakeRv3032 fake;
   beginCliHarness(fake, true);
@@ -11795,6 +11987,12 @@ int main(int, char**) {
   RUN_TEST(test_rebegin_rebinds_context_and_resets_only_lifecycle_latch);
   RUN_TEST(test_alarm_timer_and_pmu_round_trips_are_cooperative);
   RUN_TEST(test_clkout_factory_defaults_and_persistence_contract);
+  RUN_TEST(test_clkde_does_not_replay_esyn);
+  RUN_TEST(test_edge_does_not_replay_esyn);
+  RUN_TEST(test_debounce_does_not_replay_esyn);
+  RUN_TEST(test_unchanged_clkde_does_not_replay_esyn);
+  RUN_TEST(test_armed_evi_guards_and_masked_updates_in_one_poll);
+  RUN_TEST(test_evi_update_transport_failures_and_guard_health);
   RUN_TEST(test_clkout_offset_temperature_and_event_round_trips);
   RUN_TEST(test_timestamp_stop_gp_and_ram_public_coverage);
   RUN_TEST(test_fake_refresh_initial_busy_and_acked_ignore_faults);
@@ -11842,6 +12040,7 @@ int main(int, char**) {
   RUN_TEST(test_phase2_generic_batch_evidence_precedence_and_reset);
   RUN_TEST(test_phase4_late_cleanup_write_requires_semantic_cleanup_failure);
   RUN_TEST(test_cli_command_transcripts_and_callback_counts);
+  RUN_TEST(test_cli_armed_evi_change_returns_terminal_busy_and_prompt);
   RUN_TEST(test_phase3_cli_invalid_mutating_commands_are_zero_io);
   RUN_TEST(test_phase3_cli_ram_and_timestamp_terminal_output);
   RUN_TEST(test_phase3_cli_owner_handoff_is_single_callback_and_preserves_status);

@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Clarified the separate authorization for generic EEPROM writes and
+  explicit primary-cell provisioning. Generic cleanup now uses the backup
+  activation constant for both its reserve and settle, still 10 ms.
 - The PlatformIO package includes the native component and example and lists
   `espidf` in its metadata. PlatformIO `framework = espidf` builds remain
   untested. Package validation checks the component manifest and example
@@ -32,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Edge, debounce and CLKOUT stop-delay updates can no longer re-arm a
+  consumed ESYN one-shot. After interrupt guards pass, an armed ESYN ends
+  a change with `BUSY` or a match with `OK`, both without writing. Configure
+  these fields before arming synchronization.
 - The Arduino CLI accepts new commands after a pending operation finishes
   even if the USB receive queue was temporarily unavailable.
 - The ESP32-S2 native console checks USB endpoint space before writing

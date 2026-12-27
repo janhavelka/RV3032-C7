@@ -51,9 +51,10 @@ constexpr size_t REGISTER_WRITE_PAYLOAD_CAPACITY =
     REGISTER_WRITE_BUFFER_CAPACITY - 1U;
 constexpr uint8_t CLKOUT_PERSIST_INDEXES[] = {0, 2, 3};
 
+// Reserve the longest BSM activation after restoring backup switching.
 constexpr uint32_t persistentCleanupReserveMs(uint32_t i2cTimeoutMs) {
   return EEPROM_CLEANUP_READY_TIMEOUT_MS +
-         6U * i2cTimeoutMs + EEPROM_WRITE_SETTLE_MS;
+         6U * i2cTimeoutMs + BACKUP_ACTIVATION_LEVEL_MS;
 }
 
 // Once WRITE_ONE is dispatched it is never replayed. Reserve the complete
@@ -1140,6 +1141,20 @@ Status RV3032::pollJob(uint32_t now_ms, uint8_t maxInstructions, uint8_t& instru
                 _job.registerUpdateImplementedMask) &
                ~_job.registerUpdateClearMask) |
               _job.registerUpdateSetMask);
+          if (_job.registerUpdateReg == cmd::REG_EVI_CONTROL) {
+            constexpr uint8_t ESYN_MASK = 1u << cmd::EVI_ESYN_BIT;
+            const uint8_t requestedMask = static_cast<uint8_t>(
+                _job.registerUpdateClearMask | _job.registerUpdateSetMask);
+            // An event can consume ESYN after this read. Copying it could
+            // re-arm the next event, while clearing it could cancel a live arm.
+            if ((observedValue & ESYN_MASK) != 0 &&
+                (requestedMask & ESYN_MASK) == 0) {
+              if (_job.registerUpdateValue == observedValue) {
+                return finishJob(Status::Ok());
+              }
+              return finishJob(Status::Error(Err::BUSY, "ESYN is armed"));
+            }
+          }
           const uint8_t resultingBsm = static_cast<uint8_t>(
               _job.registerUpdateValue & cmd::PMU_BSM_MASK);
           const bool chargingEnabled =
@@ -5717,8 +5732,7 @@ Status RV3032::processPersistentJob(PersistentOp& op, uint32_t& nowMs, bool& cal
         op.writeReport.cleanupVerified = true;
         op.cleanupRequired = false;
       }
-      op.notBeforeMs =
-          nowMs + EEPROM_WRITE_SETTLE_MS;
+      op.notBeforeMs = nowMs + BACKUP_ACTIVATION_LEVEL_MS;
       op.state = EepromState::SETTLE;
       return inProgress;
     }
