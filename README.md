@@ -6,6 +6,10 @@ and timing callbacks. The core uses fixed storage.
 
 [![CI](https://github.com/janhavelka/RV3032-C7/actions/workflows/ci.yml/badge.svg)](https://github.com/janhavelka/RV3032-C7/actions/workflows/ci.yml)
 
+This guide covers the current checkout. The native ESP-IDF component,
+shared CLI and ESYN safeguards arrived after the `v3.1.0` release.
+See [Unreleased](CHANGELOG.md#unreleased) and the [documentation index](docs/README.md).
+
 ## Run the bring-up CLI
 
 Both examples use SDA GPIO8 and SCL GPIO9 at 400 kHz. Fit external pull-ups,
@@ -64,10 +68,11 @@ covers adding the root component as a local dependency.
   and uses an injected yielding wait callback.
 - No operation performs application bus recovery or blindly retries a possibly
   mutating transfer.
-- Transport callbacks are synchronous borrowed-buffer calls with a closed
-  I2C-only status domain. Cooperative deadlines are exclusive and are checked
-  again at callback completion. A callback that exceeds its supplied timeout
-  is reported as `I2C_TIMEOUT`.
+- Transport callbacks are synchronous and borrow buffers only for the call.
+  Timed cooperative work with `nowMs` records callback overruns as
+  `I2C_TIMEOUT` in health. Some writes can still be reconciled by readback.
+  Without a clock hook, timed work charges each callback its full timeout.
+  Single-transfer helpers and `probe()` rely on the adapter for timeout detection.
 
 ## Memory model
 
@@ -93,54 +98,48 @@ issues at most one write-one command per byte, and directly verifies durability.
 
 ## Integration sketch
 
+This Arduino sketch uses the repository's example board and transport
+helpers. Call `startRtc()` once from the bus owner and check its return
+value. After a successful start, call `pollRtc()` once per owner loop and
+handle each result. The application decides when to start a job.
+
 ```cpp
-#include <Wire.h>
+#include "examples/common/BoardConfig.h"
 #include "RV3032/RV3032.h"
 
 RV3032::RV3032 rtc;
 
-static uint32_t nowMs(void*) { return millis(); }
-static void waitMs(uint32_t delayMs, void*) {
-  // Arduino-ESP32 delay() is relative to scheduler ticks. One guard tick
-  // prevents a near-boundary call from returning before delayMs has elapsed.
-  delay(delayMs + 1U);
-}
-
-void setup() {
+RV3032::Status startRtc() {
+  if (!board::initI2c()) {
+    return RV3032::Status::Error(RV3032::Err::I2C_BUS, "Wire startup failed");
+  }
   RV3032::Config cfg{};
-  cfg.i2cWrite = mySingleAttemptWrite;
-  cfg.i2cWriteRead = myBoundedRead;
+  cfg.i2cWrite = transport::wireWrite;
+  cfg.i2cWriteRead = transport::wireWriteRead;
   cfg.i2cUser = &Wire;
-  cfg.nowMs = nowMs;
-  cfg.waitMs = waitMs;
-  cfg.timeUser = nullptr;
-  cfg.i2cTimeoutMs = 50;
+  cfg.nowMs = [](void*) -> uint32_t { return millis(); };
+  cfg.i2cTimeoutMs = board::I2C_TIMEOUT_MS;
   cfg.enableEepromWrites = false;
 
-  RV3032::Status st = rtc.begin(cfg);   // validates/binds; zero I2C
-  if (!st.ok()) return;
-  st = rtc.probe();                     // address communication, not identity
-  if (!st.ok()) return;
+  RV3032::Status st = rtc.begin(cfg);  // Binds callbacks with zero I2C.
+  if (!st.ok()) return st;
+  return rtc.probe();
 }
 
-void loop() {
-  const uint32_t now = nowMs(nullptr);
+RV3032::Status pollRtc() {
+  const uint32_t now = millis();
   if (rtc.isOrdinaryJobBusy()) {
     uint8_t used = 0;
-    RV3032::Status job = rtc.pollJob(now, 1, used);
-    handleRtcJobProgress(job);          // at most one library callback
-  } else if (rtc.isEepromPollable()) {
-    RV3032::Status persistence = rtc.tick(now); // one EEPROM instruction
-    if (!persistence.ok() && !persistence.inProgress()) {
-      handleRtcPersistenceFailure(persistence);
-    }
+    return rtc.pollJob(now, 1, used);
   }
+  if (rtc.isEepromPollable()) return rtc.tick(now);
+  return RV3032::Status::Ok();
 }
 ```
 
-The application supplies the transport callbacks and handles errors. The
-Arduino shell binds them to Wire and the native shell binds them to
-`i2c_master`. Each shell owns its bus and lends its driver to the shared CLI.
+The example helpers live outside the library. Replace them with your own
+bus initialization and callbacks when integrating into another project.
+The native shell uses `i2c_master`.
 
 Use `isOrdinaryJobBusy()` and `isEepromPollable()` to select one polling
 surface per owner pass. `isJobBusy()` combines active work; `isEepromBusy()`
@@ -171,34 +170,24 @@ arguments on failure. Writing Seconds resets the hundredths
 counter and the 4096 Hz through 1 Hz prescalers. These helpers do not inspect
 or clear Status flags.
 
-Applications needing stronger evidence choose one cooperative job and poll it
-to a terminal result before admitting another. For a status-first snapshot:
+Choose one job at a time. To check validity before reading the calendar, use
 
 ```cpp
-const uint32_t now = nowMs(nullptr);
-RV3032::Status st = rtc.startReadTimeSnapshotJob(now);
-if (!st.inProgress()) handleRtcJobAdmissionFailure(st);
-
-// One owner-loop step; repeat with a freshly sampled time while IN_PROGRESS.
-const uint32_t pollNow = nowMs(nullptr);
-uint8_t used = 0;
-st = rtc.pollJob(pollNow, 1, used);
+RV3032::Status st = rtc.startReadTimeSnapshotJob(millis());
 ```
 
-For a verified set that deliberately clears PORF/VLF, use this instead after
-the previous job is terminal:
+To set the time and deliberately clear PORF/VLF, use
 
 ```cpp
-const uint32_t now = nowMs(nullptr);
 RV3032::Status st =
-    rtc.startSetTimeAndClearInvalidFlagsVerifiedJob(value, now);
-if (!st.inProgress()) handleRtcJobAdmissionFailure(st);
-
-// One owner-loop step; repeat with a freshly sampled time while IN_PROGRESS.
-const uint32_t pollNow = nowMs(nullptr);
-uint8_t used = 0;
-st = rtc.pollJob(pollNow, 1, used);
+    rtc.startSetTimeAndClearInvalidFlagsVerifiedJob(value, millis());
 ```
+
+Only `IN_PROGRESS` means the start succeeded. Call `pollRtc()` on successive
+owner passes until the job finishes. Before starting another job, retrieve
+the matching result with `getReadTimeSnapshotJobResult(snapshot)` or
+`getSetTimeAndClearInvalidFlagsVerifiedJobResult(report)`. Inspect the terminal
+status even when the report contains useful partial evidence.
 
 The snapshot reads Status before the calendar, returns typed `StatusFlags` from
 that same first callback, and short-circuits when typed PORF or VLF is set. The
@@ -213,20 +202,19 @@ The 200 ms snapshot and 700 ms verified-set defaults are executable across the
 accepted `i2cTimeoutMs` range. A custom verified-set timeout must also retain
 the public `MIN_SET_TIME_OPERATION_BUDGET_MS` post-mutation proof interval.
 
-Every simple Status clearer for AF, TF, UF, EVF, PORF, and VLF applies this
-silicon rule: any Status-register write clears THF and TLF. If either omitted
-flag is already set at the guard read, the operation returns `INVALID_PARAM`
-without writing. An assertion after the guard read cannot be preserved. The
-verified calendar-set job is a separate contract: its public name promises
-PORF/VLF clearing, its `VerifiedTimeSetReport` captures pre-clear THF/TLF
-evidence, and its Status write still has the unavoidable THF/TLF side effect.
+**Every Status-register write clears THF and TLF.** Simple flag clearers
+succeed without writing when none of the requested flags is set. Otherwise,
+a set THF or TLF omitted from the request causes `INVALID_PARAM` without a
+write. A temperature flag that asserts after the guard read can still be lost.
+The verified calendar setter deliberately clears PORF/VLF and records
+pre-clear THF/TLF in `VerifiedTimeSetReport`.
 
 ## Persistent APIs
 
 Explicit reads work even when generic writes are disabled:
 
 ```cpp
-const uint32_t now = nowMs(nullptr);
+const uint32_t now = millis();
 RV3032::Status st = rtc.startReadConfigurationEepromJob(
     RV3032::ConfigurationEepromRegister::PMU, now);
 if (!st.inProgress()) handleRtcJobAdmissionFailure(st);
@@ -235,7 +223,7 @@ if (!st.inProgress()) handleRtcJobAdmissionFailure(st);
 After that job is terminal, a separate user-EEPROM read may be admitted:
 
 ```cpp
-const uint32_t now = nowMs(nullptr);
+const uint32_t now = millis();
 RV3032::Status st = rtc.startReadUserEepromJob(offset, length, now);
 if (!st.inProgress()) handleRtcJobAdmissionFailure(st);
 ```
@@ -243,7 +231,7 @@ if (!st.inProgress()) handleRtcJobAdmissionFailure(st);
 User EEPROM writes require `Config::enableEepromWrites=true`:
 
 ```cpp
-const uint32_t now = nowMs(nullptr);
+const uint32_t now = millis();
 RV3032::Status st = rtc.startWriteUserEepromJob(offset, data, length, now);
 if (!st.inProgress()) handleRtcJobAdmissionFailure(st);
 ```
@@ -252,10 +240,10 @@ Public user EEPROM offsets are `0..31`; each job is limited to 16 bytes. Write
 authority is deliberately limited to configuration C0..C5 and typed user
 EEPROM CB..EA; it never authorizes password registers. Password protection must
 be disabled for supported operation. A module protected by other firmware is
-unsupported and requires out-of-band service. Callback success alone cannot
-prove a protected write changed silicon; typed multi-transfer operations rely
-on readback, and ordinary single writes exist only under this product
-precondition. The library copies write input into fixed storage at admission.
+unsupported and requires out-of-band service. A successful write callback
+alone cannot prove a change on the chip. Only operations that explicitly
+verify readback provide that evidence. The library copies write input into
+fixed storage at admission.
 Reads use an adaptive two-read staging proof, and a failed multi-byte read
 reports only the number of bytes positively proven. Each changed byte is
 written with at most one `0x21` write-one attempt, reconciled after ambiguous
@@ -270,13 +258,12 @@ entries are queued; unrelated jobs remain blocked. Capacity is checked before
 active mutation, and an exact request coalesces only with the newest pending
 value for that address, preserving FIFO final-state intent. The application
 advances durable work with `Status tick(uint32_t nowMs)` or `pollEeprom()`.
-`tick()` delegates exactly one EEPROM instruction and returns
-`NOT_INITIALIZED`, ordinary-job `BUSY`, progress, or the cached terminal EEPROM
-status; it does not discard failures. READ_ONE/WRITE_ONE wait
-intervals start after the command transport callback completes; the generic
-`eepromTimeoutMs` window begins after the mandatory 10 ms WRITE_ONE settle.
-Successful cleanup restores and verifies the queued intended active C0..C5
-mirror as well as the saved safe-access state.
+`tick()` uses a budget of one callback. A wait can consume none. It returns
+a precondition error, progress, an item failure or the cached batch result.
+READ_ONE and WRITE_ONE waits start after command callback completion. The
+generic `eepromTimeoutMs` window begins after the driver's 10 ms WRITE_ONE
+settle. Successful cleanup verifies the intended active mirror and clears
+EERD while preserving the other implemented Control 1 bits.
 
 Direct EEPROM read/write budgets include the two READ_ONE waits before the
 cleanup cutoff. Without `nowMs`, admission also budgets all first-byte
@@ -297,19 +284,17 @@ already established by direct persistent readback. Generic batch diagnostics
 expose the same two first-cause statuses in `SettingsSnapshot`; a new batch,
 `begin()`, or `end()` resets them.
 
-An ordinary queue-item failure is returned at that item boundary. Later items
-remain queued for a subsequent poll, while the first operation failure remains
-the batch status so a later success cannot hide it. Once a hard operation
-deadline is reached, no further callback is
-started. If access-state cleanup was still required, the terminal error is
-`EEPROM_CLEANUP_FAILED` so an unproven safe state is never reported as a plain
-timeout. That terminal cleanup failure cancels remaining queued items and does
-not start another EEPROM command. `persistentAccessStateUnproven` then remains
-set in `SettingsSnapshot`, and new persistence is rejected until the
-application runs and proves `startPersistentAccessStateRecoveryJob()` with its
-intended C0. The synchronous primary-cell ensure operation obeys the same latch:
-it is rejected with zero I/O until recovery, and an ensure that cannot prove
-its own C0/Control 1 cleanup sets the latch.
+Ordinary item failures are returned at the item boundary. Later items can
+still run, and the first error remains visible in the batch result. Reaching
+the whole-item deadline cancels **all remaining items**, even during the
+final settle after access was verified. Expiry alone reports `TIMEOUT`.
+
+Unproven C0 or Control 1 cleanup cancels the queue, reports
+`EEPROM_CLEANUP_FAILED` and sets `persistentAccessStateUnproven` in
+`SettingsSnapshot`. To resume persistence, run
+`startPersistentAccessStateRecoveryJob()` with the intended C0 and check its
+proof. The same latch blocks primary-cell ensure before I/O and is set if
+ensure cannot prove cleanup.
 The latch survives `end()`/`begin()` on the same driver object, including
 abandoned active cleanup and callback rebinding. Recovery remains available
 with generic writes disabled; `begin()` always validates its EEPROM timeout.
@@ -354,13 +339,12 @@ the active RAM mirrors:
 - `setClkoutFrequency()` selects XTAL mode/FD while retaining the stored HFD;
 - `setClkoutConfig()` sets direct enable, OS, FD, and HFD.
 
-With persistence enabled, `setClkoutEnabled()` queues exact C0, while
-`setClkoutFrequency()` and `setClkoutConfig()` queue exact C0, C2, and C3 after
-active readback proof. C1 is preserved during the active four-byte burst but
-is not a CLKOUT persistence target. The ordinary job's terminal success proves
-the active mirrors only; the application must then drive `tick()` or
+With persistence enabled, `setClkoutEnabled()` queues C0 after a successful
+write callback, without reading the active value back. The frequency and
+full configuration jobs verify the active C0..C3 burst, including preserved
+C1, before queuing C0, C2 and C3. In both cases, drive `tick()` or
 `pollEeprom()` and require terminal `getEepromStatus()` success for durable
-readback proof. Compare-before-write avoids wearing an already-equal byte.
+proof. Compare-before-write avoids wearing an already-equal byte.
 
 CLKIE, CLKF, Clock Interrupt Mask (`0x14`), and CLKDE (`0x15`) are active-only
 controls/evidence and are not part of C0/C2/C3 persistence. Before changing
@@ -369,8 +353,10 @@ returns `BUSY` without mutation.
 
 ## Cooperative configuration evidence
 
-Timer, periodic-update, backup, CLKOUT, and temperature-event jobs publish a
-`ConfigurationJobReport`. Its terminal state is exactly one of
+Staged timer, periodic-update, backup, CLKOUT frequency and configuration,
+and temperature-event jobs publish a `ConfigurationJobReport`. The CLKOUT
+enable-only setter is a separate register update. The report's terminal
+state is one of
 `UNCHANGED`, `REQUESTED_VERIFIED`, `SAFE_DISABLED_VERIFIED`, or `UNKNOWN`.
 `operationStatus` retains the first forward failure; `cleanupStatus` retains
 the first safe-state or reconciliation failure. `mutationAttempted` is set
@@ -392,15 +378,17 @@ never issues a cleanup PMU write or replays its one requested write.
 Backup mode configuration is cooperative:
 
 ```cpp
-const uint32_t now = nowMs(nullptr);
+const uint32_t now = millis();
 RV3032::Status st = rtc.startSetBackupSwitchModeJob(
     RV3032::BackupSwitchMode::Level, now);
 ```
 
-The public enum is encoded explicitly: Off=`00`, Direct=`01`, Level=`10`;
-observed raw `11` is also disabled. Admission requires BSIE=0 and an exclusive
-timeout satisfying `4 * i2cTimeoutMs + activationMs + 1`, up to 1000 ms, where
-activation is 2 ms for disabled-to-Direct and 10 ms for disabled-to-Level.
+Backup modes encode Off as `00`, Direct as `01` and Level as `10`. Raw `11`
+also means disabled. Admission requires at least
+`4 * i2cTimeoutMs + activationMs + 1` ms and allows up to 1000 ms. The
+requested mode sets the allowance (Off 0, Direct 2, Level 10 ms). The first
+poll checks BSIE and ends the job with `BUSY` if set. Only a transition
+from disabled to Direct or Level requires the activation wait.
 The job preserves non-BSM PMU bits, checks optional C0 queue capacity before
 mutation, writes at most once, reconciles by exact implemented-bit readback,
 and cannot report terminal success before the activation not-before boundary.
@@ -515,12 +503,12 @@ STOP/ESYN/CLKDE/GP bits, hardware EEbusy/EEF, Status/reset/validity,
 user RAM, supported configuration/user EEPROM, and passive
 health diagnostics.
 
-Alarm date 0 restores the vendor's AF-never-sets reset state; setting every AE
-bit instead means an event every minute. CLKOUT configuration is staged through
-the cooperative engine: interrupt-controlled output must first be disabled and
-inactive, then direct output is stopped before FD/HFD/OS change. Temperature
-event configuration likewise disables detection while replacing independent
-signed thresholds. The offset API uses the exact 0.238418579 ppm nominal step,
+`setAlarmTime()` with date 0 enables date comparison against an impossible
+date, so AF never sets. Disabling all three comparisons gives an event every
+minute. For CLKOUT frequency and full configuration changes, interrupt-driven
+output must be disabled and inactive. The job stops direct output before
+changing FD/HFD/OS. Temperature event configuration disables detection
+while replacing independent signed thresholds. The offset API uses the exact 0.238418579 ppm nominal step,
 and CLKOUT register values above 52 MHz are exposed but are outside the vendor's
 guaranteed electrical-characteristic range.
 
@@ -570,19 +558,17 @@ and wrap from `UINT32_MAX` to zero.
 
 ## Wire example adapter
 
-`examples/common/I2cTransport.h` makes one transfer attempt per admitted
-write or register-read callback. Its Wire adapter, validated with
-Arduino-ESP32 3.3.11, applies the callback's
-supplied timeout as one hard, exclusive bound across the complete callback.
-Each blocking Wire phase gets only the remaining interval, and RAII restores
-the application's prior Wire timeout on every exit. A short staging write is
-not retried: the adapter emits one bounded final STOP before returning an
-I2C-domain error. The application must serialize the shared bus and keep the
-Wire mutex uncontended during the synchronous callback; the adapter does not
-add a second lock or scheduler.
-Zero/partial reads return `I2C_ERROR` with the received-byte count because
-Wire discards the backend error. They do not prove an address NACK; an
-explicit address-NACK result still maps to `DEVICE_NOT_FOUND` in the core.
+`examples/common/I2cTransport.h` shares one deadline across the Wire phases
+and restores the application's previous timeout. It declines to start a
+transaction with 1 ms or less remaining. On Arduino-ESP32 3.3.11, a blocking
+call can return late. The adapter reports `I2C_TIMEOUT` when the deadline
+expires. If staging fails, it flushes the payload and ends the transaction
+to release the Wire mutex, using a 1 ms release timeout if already expired.
+It never replays the payload. Serialize the bus and keep the mutex uncontended.
+
+Wire discards the underlying error on zero or partial reads. The adapter
+returns `I2C_ERROR` with the received byte count when still within budget.
+Only an explicit address NACK maps to `DEVICE_NOT_FOUND` in `probe()` and `recover()`.
 
 The example's `initWire()` is startup-only, before Wire owns the pins. It uses
 open-drain bus-clear pulses and one bounded SCL-wait budget, and fails if either
@@ -600,12 +586,13 @@ ranges, error mapping and SDK-internal bus recovery. [ESP-IDF integration](docs/
 
 Each shell supplies console, clock, scanner and platform-version callbacks.
 The shared engine in `examples/common/Rv3032Cli.cpp` validates the full
-command before dispatch and advances one pending job with a budget of one
-callback per poll. It prints the result after the ordinary job and any queued
-persistence finish. It prints one diagnostic after 15 seconds if work is
-still pending. It drains busy-time input in batches of up to 256 bytes per
-pass. This includes queued commands and partial lines received during the
-final callback.
+command before dispatch and advances pending cooperative work with at most
+one callback per poll. This budget does not cover synchronous commands such
+as scanning the bus or explicit primary-cell provisioning. The engine reports
+the result after the ordinary job and any queued persistence finish. It
+prints one diagnostic if work is still pending after 15 seconds. It drains
+busy-time input in batches of up to 256 bytes per pass. This includes queued
+commands and partial lines received during the final callback.
 [Ownership and polling contracts](docs/ARCHITECTURE.md)
 
 ## Repository and examples
@@ -640,9 +627,8 @@ procedures. [Verification guide](docs/VERIFICATION.md)
 
 ## Versioning
 
-`v3.1.0` identifies the tagged 3.1.0 release. The native ESP-IDF component
-and shared CLI are subsequent changes listed under Unreleased in the
-[changelog](CHANGELOG.md).
+The [changelog](CHANGELOG.md) separates published releases from changes
+available only in the checkout.
 
 `library.json` is the single version source. `include/RV3032/Version.h` is
 generated and must not be edited manually. `scripts/generate_version.py`

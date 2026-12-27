@@ -16,7 +16,6 @@ struct Transfer {
   uint8_t length = 0;
   uint32_t timeoutMs = 0;
   RV3032::Err statusCode = RV3032::Err::OK;
-  int32_t statusDetail = 0;
   uint8_t physicalAttempts = 1;
   bool recoveryUsed = false;
   bool mayHaveCommitted = false;
@@ -43,7 +42,6 @@ struct FakeRv3032 {
   RV3032::Err failError = RV3032::Err::I2C_BUS;
   bool failCommandAfterCommit = false;
   bool failWriteAfterCommit = false;
-  bool ignoreNextCommandAcked = false;
   bool earlyWait = false;
   uint32_t lateWaitExtraMs = 0;
   uint32_t lateWaitOrdinal = 0;
@@ -52,7 +50,6 @@ struct FakeRv3032 {
   uint32_t lateCallbackExtraMs = 0;
   uint32_t advanceNowOnCall = 0;
   uint32_t advanceNowByMs = 0;
-  uint32_t readOneDispatchNowCall = 0;
   uint32_t writeOneDispatchNowCall = 0;
   uint32_t readRecoveryRetryOrdinal = 0;
   uint32_t readRecoveryDelayMs = 0;
@@ -295,11 +292,6 @@ struct FakeRv3032 {
         // The vendor defines commands presented while EEbusy as ignored.
         return;
       }
-      if (ignoreNextCommandAcked) {
-        ignoreNextCommandAcked = false;
-        protocolViolation = true;
-        return;
-      }
       if (value != RV3032::cmd::EEPROM_CMD_READ_ONE &&
           value != RV3032::cmd::EEPROM_CMD_WRITE_ONE) {
         if (value == RV3032::cmd::EEPROM_CMD_UPDATE_ALL) {
@@ -394,12 +386,8 @@ struct FakeRv3032 {
     const bool ignore = fake.ignoreWriteOrdinal != 0 &&
                         fake.callbackCount == fake.ignoreWriteOrdinal;
     const bool command = data[0] == RV3032::cmd::REG_EE_COMMAND;
-    if (command && len == 2) {
-      if (data[1] == RV3032::cmd::EEPROM_CMD_READ_ONE) {
-        fake.readOneDispatchNowCall = fake.nowCallCount;
-      } else if (data[1] == RV3032::cmd::EEPROM_CMD_WRITE_ONE) {
-        fake.writeOneDispatchNowCall = fake.nowCallCount;
-      }
+    if (command && len == 2 && data[1] == RV3032::cmd::EEPROM_CMD_WRITE_ONE) {
+      fake.writeOneDispatchNowCall = fake.nowCallCount;
     }
     const bool commitAfterFailure = command
         ? fake.failCommandAfterCommit
@@ -422,7 +410,6 @@ struct FakeRv3032 {
     if (fail) {
       if (transfer != nullptr) {
         transfer->statusCode = fake.failError;
-        transfer->statusDetail = static_cast<int32_t>(fake.callbackCount);
         transfer->mayHaveCommitted = commitAfterFailure;
       }
       return RV3032::Status::Error(fake.failError,
@@ -457,7 +444,6 @@ struct FakeRv3032 {
       fake.applyPostCallbackFault();
       if (transfer != nullptr) {
         transfer->statusCode = fake.failError;
-        transfer->statusDetail = static_cast<int32_t>(fake.callbackCount);
       }
       return RV3032::Status::Error(fake.failError,
                                    "injected callback failure",

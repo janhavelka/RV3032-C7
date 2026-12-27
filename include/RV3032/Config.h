@@ -43,7 +43,8 @@ enum class BackupChargePolicy : uint8_t {
 ///       before dispatch.
 /// @warning One invocation is exactly one physical write attempt. The callback
 ///          must not retry, recover the bus, or replay a possibly mutating
-///          transfer. Ambiguous outcomes are reconciled by later driver reads.
+///          transfer. Only operations with explicit readback can reconcile
+///          ambiguous outcomes.
 using I2cWriteFn = Status (*)(uint8_t addr, const uint8_t* data, size_t len,
                               uint32_t timeoutMs, void* user);
 

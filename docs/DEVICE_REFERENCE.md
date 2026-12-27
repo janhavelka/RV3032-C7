@@ -96,15 +96,12 @@ ones in bits 7:2 preserve UF/TF/AF/EVF across the cooperative pre-read/write
 window, while PORF/VLF receive zeros. THF/TLF still clear unconditionally, and
 their immediately-preceding values are retained as typed report evidence.
 
-Guarded general Status clearing writes one to every unnamed lower-six W0C flag,
-so a newly asserted UF/TF/AF/EVF/PORF/VLF between its read and write is
-preserved. The simple AF, TF, UF, EVF, PORF, and VLF clearers also enforce this
-rule: any Status-register write clears THF and TLF in silicon. If either
-omitted flag is already set at the guard read, the operation returns
-`INVALID_PARAM` without writing. An assertion after the guard read cannot be
-preserved. The verified calendar-set job is separate: it promises PORF/VLF
-clearing and captures pre-clear THF/TLF evidence instead of taking the simple
-clearer's `INVALID_PARAM` exit.
+Guarded clearing writes a one for each unrequested lower-six flag, preserving
+new assertions of those flags between the read and write. If none of the
+requested flags is set, the job succeeds without writing. Otherwise, an
+already-set THF or TLF omitted from the request causes `INVALID_PARAM` and
+no write. Temperature flags that assert after the guard read can still be
+lost. The verified calendar setter uses the fixed payload described above.
 
 TEMP_LSB combines the temperature fraction with CLKF, BSF, EEBUSY, and EEF
 support flags. Typed hardware inspection distinguishes EEbusy/EEF from library
@@ -123,8 +120,10 @@ the application must explicitly consume or clear stale evidence as appropriate.
 - Control 1 contains EERD, USEL, GP0, timer enable, and timer source.
 - Control 2 AIE is bit 3 and EIE is bit 2; it also contains STOP, CLKIE, UIE,
   TIE, and GP1.
-- STOP also halts the documented calendar/CLKOUT/timer/update/EVI-filter/
-  temperature functions until restart and resets the lower prescalers.
+- STOP resets the lower prescalers and halts calendar, alarm, timer,
+  update, EVI filtering and temperature functions. It stops the 1024 Hz,
+  64 Hz and 1 Hz XTAL outputs. The 32.768 kHz XTAL and HF outputs continue
+  (Application Manual §4.21.1 and the CLKOUT selection tables).
 - Control 3 contains temperature event/interrupt controls and BSIE.
 - EVI Control has no generic enable bit 3.
 - PMU C0 fields are NCLKE, BSM, TCR, and TCM. TCR and TCM are independent.
@@ -157,7 +156,8 @@ uses readback-only reconciliation within four callbacks. A disabled-to-Direct
 transition has a 2 ms activation not-before boundary; disabled-to-Level has a
 10 ms boundary, both measured from write callback completion. Admission uses
 the exclusive minimum `4 * i2cTimeoutMs + activationMs + 1` and a 1000 ms
-maximum. Register proof and fake timing do not prove real retention,
+maximum. The allowance depends on the requested mode (0, 2 or 10 ms for
+Off, Direct or Level). Register proof and fake timing do not prove real retention,
 backup-source voltage/topology safety, or electrical activation timing.
 
 The primary-cell target is exactly:
@@ -231,11 +231,12 @@ The library maps CLKOUT persistence as follows:
 - CLKIE, CLKF, Clock Interrupt Mask, CLKDE, and interrupt source selection are
   active-only and reset independently of configuration EEPROM.
 
-Persistence is opt-in through `Config::enableEepromWrites`. Active proof comes
-from the ordinary configuration job; durable proof comes later from the generic
-EEPROM owner after compare-before-write, at most one WRITE_ONE per changed byte,
-direct readback, and verified restoration. These software proofs do not show a
-physical CLKOUT waveform or voltage-domain behavior.
+Persistence is opt-in through `Config::enableEepromWrites`. The enable-only
+job queues C0 after a successful write callback without active readback.
+The frequency and full configuration jobs verify the active C0..C3 burst
+before queuing. A successful batch requires comparing each persistent byte,
+issuing at most one WRITE_ONE per changed byte, verifying content and
+completing cleanup. These checks do not measure the CLKOUT waveform.
 
 Offset C1 is a signed six-bit measured-error correction with an exact nominal
 step of `1000000 / (32768 * 128)` = 0.238418579 ppm. The
@@ -278,30 +279,31 @@ Commands used by the implementation:
 Before either reading or writing EEPROM, automatic refresh must be disabled
 with EERD=1 and backup switchover must be disabled with BSM=`00/11`; a command
 may start only when EEbusy is clear. The driver additionally clears TCM in its
-temporary safe C0 and verifies the access state before dispatch. EEBUSY and
-EEF are checked before mutation and after vendor waits. A READ_ONE requires
-at least 1 ms settling; a WRITE_ONE requires at least 10 ms before completion
-polling. Both waits are
-measured from completion of the command transport callback. The configured
-generic EEPROM timeout is an additional bounded busy-poll window after the
-write settle. Safe C0 access and cleanup include the documented 10 ms
-backup-switch settle interval.
+temporary safe C0 and verifies the access state before dispatch. It waits
+1 ms after READ_ONE or 10 ms after WRITE_ONE, measured from completion of
+the command callback. These driver intervals follow the examples in
+Application Manual §4.6.7. The generic busy-poll timeout starts after the
+write wait. The driver checks EEbusy and inspects EEF for write failures.
+A separate 10 ms interval after the cooperative Control 1 cleanup check
+allows backup switching to settle (§§4.2.2–4.2.3).
 
 The RV3032 command sequences in Application Manual Rev. 1.3 sections 4.6.5
 and 4.6.6 dispatch `0x21` or `0x22` after staging; they do not require a preceding
 `0x00` command. EECMD reads zero, so reading that register cannot prove a
-command was accepted. The driver's two-READ_ONE content proof first reads a
-byte with a known staged sentinel, then stages the complement of that observed
-byte before a second read. Equal results distinguish persistent content from
-unchanged staging data, including when the real byte equals the first sentinel.
+command was accepted. Cooperative reads use two READ_ONE commands. The
+first replaces a known sentinel with the observed byte. The second follows
+staging of that byte's complement. Matching reads establish content even
+when the real byte equals the first sentinel. Synchronous primary-cell
+ensure uses a single READ_ONE per C0 inspection. It stages `0x80` and
+rejects results with C0's unimplemented bit 7 set.
 
 Persistent content proof and access-state cleanup proof are independent.
 Typed reports retain the first forward status, first cleanup status, durable
 proof, and partial byte counts even if later C0/Control 1 restoration fails.
-Generic queue batches retain those two first causes separately; cleanup failure
-has semantic `EEPROM_CLEANUP_FAILED` precedence. It cancels remaining entries
-only when C0/Control 1 access state is unproven; an auxiliary cleanup failure
-with exact access-state proof retains them for a subsequent poll.
+Generic queue batches retain the first operation and cleanup errors.
+Cleanup failure takes precedence as `EEPROM_CLEANUP_FAILED`. Later items
+can run after an ordinary failure with verified access. Unproven access
+or expiry of the whole-item deadline discards all remaining entries.
 
 A command callback error does not prove the command failed to reach silicon.
 The driver therefore never retries WRITE_ONE blindly. It performs direct
@@ -327,5 +329,5 @@ EECMD at `0x3D..0x3F` remain available to the managed EEPROM engine.
 
 Password protection must be disabled for supported operation. A module
 protected by other firmware is unsupported and requires out-of-band service.
-Transport success cannot prove a write changed protected silicon; supported
-typed multi-transfer operations rely on readback.
+A successful callback alone cannot prove a change on protected silicon.
+Only operations with explicit verification check the resulting value.

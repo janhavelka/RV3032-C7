@@ -112,11 +112,6 @@ Status mapPresenceError(const Status& st) {
   return st;
 }
 
-bool isKnownRegisterAddress(uint8_t reg) {
-  return reg <= cmd::REG_USER_RAM_END ||
-         (reg >= cmd::CONFIG_EEPROM_START && reg <= cmd::CONFIG_EEPROM_END);
-}
-
 bool validRegisterSpan(uint8_t reg, size_t len) {
   return len != 0 && len <= 256U - static_cast<size_t>(reg);
 }
@@ -2518,16 +2513,10 @@ Status RV3032::probe() {
   if (!_config.i2cWriteRead) {
     return Status::Error(Err::INVALID_CONFIG, "I2C callbacks not configured");
   }
-  // Read the Status register to prove address response/communication for this
-  // transaction. An ACK/read cannot prove the responding silicon's identity.
-  // Uses raw I2C (no health tracking) - this is a diagnostic-only function.
-  // The status register value is not used; we only check if I2C succeeds.
+  // Probe checks communication without updating health or identifying silicon.
+  const uint8_t reg = cmd::REG_STATUS;
   uint8_t statusReg = 0;
-  Status st = _readRegisterRaw(cmd::REG_STATUS, statusReg);
-  (void)statusReg;
-
-  // Do NOT call _updateHealth() - probe is diagnostic only
-  return mapPresenceError(st);
+  return mapPresenceError(_i2cWriteReadRaw(&reg, 1, &statusReg, 1).status);
 }
 
 Status RV3032::recover() {
@@ -2539,9 +2528,7 @@ Status RV3032::recover() {
 
   uint8_t statusReg = 0;
   const uint8_t reg = cmd::REG_STATUS;
-  Status st = _i2cWriteReadPresenceTracked(&reg, 1, &statusReg, 1);
-  (void)statusReg;
-  return st;
+  return _i2cWriteReadPresenceTracked(&reg, 1, &statusReg, 1);
 }
 
 // ===== I2C Transport Wrappers =====
@@ -2652,7 +2639,6 @@ RV3032::TimedTransferResult RV3032::_i2cWriteReadTrackedBefore(
   result.status = prepareTrackedTransferBefore(
       nowMs, deadlineMs, callbackStartedAt, timeoutMs);
   if (!result.status.ok()) {
-    result.completedAtMs = nowMs;
     return result;
   }
 
@@ -2671,7 +2657,6 @@ RV3032::TimedTransferResult RV3032::_i2cWriteTrackedBefore(
   result.status = prepareTrackedTransferBefore(
       nowMs, deadlineMs, callbackStartedAt, timeoutMs);
   if (!result.status.ok()) {
-    result.completedAtMs = nowMs;
     return result;
   }
 
@@ -2707,55 +2692,37 @@ RV3032::TimedTransferResult RV3032::finishTrackedTransferBefore(
     const RawTransferResult& raw, uint32_t callbackStartedAt,
     uint32_t timeoutMs, uint32_t& nowMs, uint32_t deadlineMs) {
   TimedTransferResult result{};
-  result.callbackInvoked = raw.callbackInvoked;
-  result.callbackStatus = raw.callbackInvoked ? raw.status : Status::Ok();
-
-  if (raw.callbackInvoked) {
-    if (_config.nowMs != nullptr) {
-      const uint32_t observed = _nowMs();
-      result.callbackTimeoutViolated =
-          static_cast<uint32_t>(observed - callbackStartedAt) > timeoutMs;
-      if (static_cast<int32_t>(observed - nowMs) > 0) nowMs = observed;
-    } else {
-      nowMs += timeoutMs;
-    }
-  }
-  result.completedAtMs = nowMs;
-  uint32_t ignored = 0;
-  result.deadlineCrossed = !remainingBefore(nowMs, deadlineMs, ignored);
-
-  Status healthStatus = raw.status;
-  if (raw.callbackInvoked && result.callbackTimeoutViolated &&
-      raw.status.code != Err::TRANSPORT_CONTRACT_VIOLATION) {
-    healthStatus = Status::Error(Err::I2C_TIMEOUT,
-                                 "Transport callback exceeded timeout");
-  }
-  if (raw.callbackInvoked) (void)_updateHealth(healthStatus);
-
   if (!raw.callbackInvoked) {
     result.status = raw.status;
-  } else if (raw.status.code == Err::TRANSPORT_CONTRACT_VIOLATION) {
-    result.status = raw.status;
-  } else if (result.callbackTimeoutViolated) {
+    return result;
+  }
+
+  result.callbackInvoked = true;
+  result.callbackStatus = raw.status;
+  Status healthStatus = raw.status;
+  if (_config.nowMs != nullptr) {
+    const uint32_t observed = _nowMs();
+    if (static_cast<uint32_t>(observed - callbackStartedAt) > timeoutMs &&
+        raw.status.code != Err::TRANSPORT_CONTRACT_VIOLATION) {
+      healthStatus = Status::Error(Err::I2C_TIMEOUT,
+                                   "Transport callback exceeded timeout");
+    }
+    if (static_cast<int32_t>(observed - nowMs) > 0) nowMs = observed;
+  } else {
+    nowMs += timeoutMs;
+  }
+  result.completedAtMs = nowMs;
+  (void)_updateHealth(healthStatus);
+
+  uint32_t ignored = 0;
+  if (!healthStatus.ok()) {
     result.status = healthStatus;
-  } else if (!raw.status.ok()) {
-    result.status = raw.status;
-  } else if (result.deadlineCrossed) {
+  } else if (!remainingBefore(nowMs, deadlineMs, ignored)) {
     result.status = Status::Error(
         Err::TIMEOUT, "Transport callback crossed operation deadline",
         static_cast<int32_t>(result.callbackStatus.code));
-  } else {
-    result.status = Status::Ok();
   }
   return result;
-}
-
-Status RV3032::_readRegisterRaw(uint8_t reg, uint8_t& value) {
-  if (!isKnownRegisterAddress(reg)) {
-    return Status::Error(Err::INVALID_PARAM, "Register address out of range");
-  }
-  uint8_t tx = reg;
-  return _i2cWriteReadRaw(&tx, 1, &value, 1).status;
 }
 
 Status RV3032::_updateHealth(const Status& st) {
@@ -3310,7 +3277,6 @@ Status RV3032::ensurePrimaryCellConfiguration(
   uint8_t control1Before = 0;
   uint8_t activeBefore = 0;
   uint8_t safeActive = 0;
-  bool control1Valid = false;
   bool control1WriteAttempted = false;
   bool accessStateVerified = false;
   bool activeValid = false;
@@ -3333,7 +3299,6 @@ Status RV3032::ensurePrimaryCellConfiguration(
     report = local;
     return operation;
   }
-  control1Valid = true;
 
   const uint8_t eerdOn = static_cast<uint8_t>(
       (control1Before & cmd::CONTROL1_IMPLEMENTED_MASK) |
@@ -3565,14 +3530,11 @@ Status RV3032::ensurePrimaryCellConfiguration(
         : PrimaryCellFailureStage::WRITE_PERSISTENT;
   }
   local.operationStatus = operation;
-  Status cleanup = cleanupPrimaryCellEnsure(operationStart, control1Before,
-                                             control1Valid,
-                                             control1WriteAttempted,
-                                             accessStateVerified, activeBefore,
-                                             activeValid, safeActive, safeValid,
-                                             safeActiveWriteAmbiguous,
-                                             persistenceTrusted, target, local,
-                                             callbackReturnedLate);
+  Status cleanup = cleanupPrimaryCellEnsure(
+      operationStart, control1Before, control1WriteAttempted,
+      accessStateVerified, activeValid, safeActive, safeValid,
+      safeActiveWriteAmbiguous, persistenceTrusted, target, local,
+      callbackReturnedLate);
   local.cleanupStatus = cleanup;
   if (!local.cleanupVerified) {
     _persistentAccessStateUnproven = true;
@@ -4221,7 +4183,6 @@ Status RV3032::resetTimestamp(TimestampSource source) {
     }
     _job = JobOp{};
     _job.activeKind = JobKind::REGISTER_UPDATE;
-    _job.registerUpdateReg = cmd::REG_TS_CONTROL;
     _job.quiescenceGuard = QuiescenceGuard{
         cmd::REG_CONTROL2,
         static_cast<uint8_t>(1u << cmd::CTRL2_EIE_BIT)};
@@ -4285,14 +4246,12 @@ Status RV3032::clearStatus(uint8_t mask) {
 }
 
 Status RV3032::getEepromHardwareFlags(EepromHardwareFlags& out) {
-  bool busy = false;
-  bool failed = false;
-  Status st = readEepromFlags(busy, failed);
-  if (st.ok()) {
-    out.busy = busy;
-    out.writeFailed = failed;
-  }
-  return st;
+  uint8_t tempLsb = 0;
+  const Status st = readRegister(cmd::REG_TEMP_LSB, tempLsb);
+  if (!st.ok()) return st;
+  out.busy = (tempLsb & cmd::EEPROM_BUSY_MASK) != 0;
+  out.writeFailed = (tempLsb & cmd::EEPROM_EEF_MASK) != 0;
+  return Status::Ok();
 }
 
 Status RV3032::clearEepromErrorFlag() {
@@ -4547,7 +4506,6 @@ RV3032::TimedTransferResult RV3032::readRegsBefore(
     uint8_t reg, uint8_t* buf, size_t len,
     uint32_t& nowMs, uint32_t deadlineMs) {
   TimedTransferResult result{};
-  result.completedAtMs = nowMs;
   const Status validation = validateReadRegsRequest(reg, buf, len);
   if (!validation.ok()) {
     result.status = validation;
@@ -4562,7 +4520,6 @@ RV3032::TimedTransferResult RV3032::writeRegsBefore(
     uint8_t reg, const uint8_t* buf, size_t len,
     uint32_t& nowMs, uint32_t deadlineMs) {
   TimedTransferResult result{};
-  result.completedAtMs = nowMs;
   const Status validation = validateWriteRegsRequest(reg, buf, len);
   if (!validation.ok()) {
     result.status = validation;
@@ -4819,17 +4776,13 @@ Status RV3032::readPersistentC0ForEnsure(
 }
 
 Status RV3032::cleanupPrimaryCellEnsure(
-    uint32_t operationStart, uint8_t control1Before, bool control1Valid,
+    uint32_t operationStart, uint8_t control1Before,
     bool control1WriteAttempted, bool accessStateVerified,
-    uint8_t activeBefore, bool activeValid, uint8_t safeActive, bool safeValid,
+    bool activeValid, uint8_t safeActive, bool safeValid,
     bool safeActiveWriteAmbiguous, bool persistenceTrusted, uint8_t target,
     PrimaryCellConfigurationReport& report,
     bool& callbackReturnedLate) {
   if (!accessStateVerified) {
-    if (!control1Valid) {
-      return Status::Error(Err::EEPROM_CLEANUP_FAILED,
-                           "Cleanup has no verified access-state basis");
-    }
     if (!control1WriteAttempted) {
       report.control1After = static_cast<uint8_t>(
           control1Before & cmd::CONTROL1_IMPLEMENTED_MASK);
@@ -4866,8 +4819,7 @@ Status RV3032::cleanupPrimaryCellEnsure(
                               EEPROM_CLEANUP_CHECK_CAP, temp, false,
                               &callbackReturnedLate);
   if (!st.ok()) {
-    report.autoRefreshHeldDisabledForSafety =
-        !persistenceTrusted && accessStateVerified && safeValid;
+    report.autoRefreshHeldDisabledForSafety = !persistenceTrusted && safeValid;
     return Status::Error(Err::EEPROM_CLEANUP_FAILED,
                          "Cleanup could not prove EEPROM idle", st.detail);
   }
@@ -4896,8 +4848,7 @@ Status RV3032::cleanupPrimaryCellEnsure(
         (observedActive & cmd::PMU_IMPLEMENTED_MASK) == activeTarget;
     if (activeTargetAlreadyVerified) report.activeAfter = observedActive;
   } else if (activeValid) {
-    activeTarget = static_cast<uint8_t>(
-        activeBefore & cmd::PMU_PRIMARY_PRESERVE_MASK);
+    activeTarget = safeActive;
   } else {
     st = ensureRead(cmd::REG_ACTIVE_PMU, &activeTarget, 1, operationStart,
                     PRIMARY_CELL_OPERATION_TIMEOUT_MS, false,
@@ -4935,10 +4886,6 @@ Status RV3032::cleanupPrimaryCellEnsure(
     activeVerifiedAt = _nowMs();
   }
 
-  if (!control1Valid) {
-    return Status::Error(Err::EEPROM_CLEANUP_FAILED,
-                         "Cleanup has no valid Control 1 value");
-  }
   uint8_t controlTarget = static_cast<uint8_t>(
       control1Before & cmd::CONTROL1_IMPLEMENTED_MASK);
   if (persistenceTrusted) {
@@ -5969,18 +5916,6 @@ bool RV3032::eepromQueuePop(uint8_t& reg, uint8_t& value) {
   _eeprom.queueTail = (_eeprom.queueTail + 1) % kEepromQueueSize;
   _eeprom.queueCount--;
   return true;
-}
-
-Status RV3032::readEepromFlags(bool& busy, bool& failed) {
-  // EEPROM busy and error flags are in Temperature LSBs register (0x0E).
-  uint8_t tempLsb = 0;
-  Status st = readRegister(cmd::REG_TEMP_LSB, tempLsb);
-  if (!st.ok()) {
-    return st;
-  }
-  busy = ((tempLsb & (1u << cmd::EEPROM_BUSY_BIT)) != 0);
-  failed = ((tempLsb & (1u << cmd::EEPROM_ERROR_BIT)) != 0);
-  return Status::Ok();
 }
 
 // ===== Conversion Helper Functions =====

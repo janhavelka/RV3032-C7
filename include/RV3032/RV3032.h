@@ -385,13 +385,13 @@ struct PrimaryCellConfigurationReport {
   /// High-level terminal outcome.
   PrimaryCellConfigurationOutcome outcome =
       PrimaryCellConfigurationOutcome::NOT_ATTEMPTED;
-  /// Phase responsible for operationStatus when the operation failed.
+  /// Failure phase, including cleanup or settling after forward success.
   PrimaryCellFailureStage failureStage = PrimaryCellFailureStage::NONE;
   /// First forward-path failure, or OK when forward work succeeded.
   Status operationStatus = Status::Ok();
   /// Access-state cleanup result, independent of operationStatus.
   Status cleanupStatus = Status::Ok();
-  /// Persistent C0 value observed before any mutation.
+  /// Persistent C0 observed before any EEPROM write.
   uint8_t persistentBefore = 0;
   /// Exact persistent C0 value derived from primary-cell policy.
   uint8_t persistentTarget = 0;
@@ -411,7 +411,7 @@ struct PrimaryCellConfigurationReport {
   bool writeCommandAttempted = false;
   /// Direct persistent readback proved the dispatched write durable.
   bool writeDurablyVerified = false;
-  /// EEPROM access state was restored and verified.
+  /// Access-state cleanup was verified or no mutation required cleanup.
   bool cleanupVerified = false;
   /// Safety cleanup left automatic refresh disabled after uncertain state.
   bool autoRefreshHeldDisabledForSafety = false;
@@ -755,10 +755,10 @@ class RV3032 {
    * @note An ordinary item failure is returned immediately, retains the
    *       remaining queue, and remains the batch status while later items are
    *       advanced by subsequent calls.
-   * @warning EEPROM_CLEANUP_FAILED cancels remaining queued items only when
-   *          C0/Control 1 access state is unproven. An auxiliary cleanup error
-   *          with exact access-state proof remains observable at the item
-   *          boundary and retains later items for a subsequent poll.
+   * @warning Unproven C0/Control 1 cleanup cancels the queue and reports
+   *          EEPROM_CLEANUP_FAILED. With verified access, an auxiliary cleanup
+   *          error leaves later items queued. Expiry of the whole-item deadline
+   *          always discards remaining items, even during the final settle.
    */
   Status pollEeprom(uint32_t now_ms, uint8_t maxInstructions, uint8_t& instructionsUsed);
 
@@ -981,8 +981,8 @@ class RV3032 {
    *       device, and owner scheduling gaps.
    * @return IN_PROGRESS when admitted, or a zero-I/O validation/admission error.
    * @note The start call performs zero I2C. Reads remain available when generic
-   *       writes are disabled, but direct access temporarily changes EERD and
-   *       active C0 and succeeds only after both are restored and verified.
+   *       writes are disabled. Direct access temporarily changes EERD and
+   *       active C0. Success requires verified C0 restoration and EERD clear.
    */
   Status startReadConfigurationEepromJob(
       ConfigurationEepromRegister reg,
@@ -1212,10 +1212,11 @@ class RV3032 {
    * 
    * @return IN_PROGRESS when admitted; pollJob() returns the terminal result.
    * @note Active-only Status W0C operation.
-   * @warning Any Status-register write clears THF and TLF in silicon. If
-   *          either omitted flag is already set at the guard read, the
-   *          operation returns INVALID_PARAM without writing. An assertion
-   *          after the guard read cannot be preserved.
+   * @warning Any Status-register write clears THF and TLF in silicon.
+   *          If no requested flag is set, the job succeeds without writing.
+   *          Otherwise, a set THF or TLF omitted from the request causes
+   *          INVALID_PARAM without a write. A temperature flag that asserts
+   *          after the guard read can still be lost.
    */
   Status clearAlarmFlag();
 
@@ -1280,10 +1281,11 @@ class RV3032 {
   Status getTimerFlag(bool& triggered);
   /**
    * @brief Cooperatively clear TF; active-only.
-   * @warning Any Status-register write clears THF and TLF in silicon. If
-   *          either omitted flag is already set at the guard read, the
-   *          operation returns INVALID_PARAM without writing. An assertion
-   *          after the guard read cannot be preserved.
+   * @warning Any Status-register write clears THF and TLF in silicon.
+   *          If no requested flag is set, the job succeeds without writing.
+   *          Otherwise, a set THF or TLF omitted from the request causes
+   *          INVALID_PARAM without a write. A temperature flag that asserts
+   *          after the guard read can still be lost.
    */
   Status clearTimerFlag();
 
@@ -1310,10 +1312,11 @@ class RV3032 {
   Status getPeriodicUpdateFlag(bool& triggered);
   /**
    * @brief Cooperatively clear UF; active-only.
-   * @warning Any Status-register write clears THF and TLF in silicon. If
-   *          either omitted flag is already set at the guard read, the
-   *          operation returns INVALID_PARAM without writing. An assertion
-   *          after the guard read cannot be preserved.
+   * @warning Any Status-register write clears THF and TLF in silicon.
+   *          If no requested flag is set, the job succeeds without writing.
+   *          Otherwise, a set THF or TLF omitted from the request causes
+   *          INVALID_PARAM without a write. A temperature flag that asserts
+   *          after the guard read can still be lost.
    */
   Status clearPeriodicUpdateFlag();
 
@@ -1330,6 +1333,7 @@ class RV3032 {
    * @param nowMs Current monotonic time.
    * @param operationTimeoutMs Exclusive whole-operation deadline. Admission
    *        requires `4 * i2cTimeoutMs + activationMs + 1`, through 1000 ms.
+   *        The requested mode sets activationMs (Off 0, Direct 2, Level 10).
    * @return IN_PROGRESS when admitted or a zero-I/O admission error.
    * @note Requires BSIE=0, preserves all implemented non-BSM PMU bits, issues
    *       at most one PMU write, verifies active readback, then waits 2 ms for
@@ -1469,8 +1473,8 @@ class RV3032 {
    *                direct output is disabled.
    * @return IN_PROGRESS when the active update is admitted. pollJob() returns
    *         its terminal result and may then queue generic persistence.
-   * @note When Config::enableEepromWrites is true, exact requested C0 is
-   *       queued after active readback proof. C2/C3 are unchanged.
+   * @note With Config::enableEepromWrites, a successful C0 write callback
+   *       queues the requested C0 without active readback. C2/C3 are unchanged.
    * @warning When EEPROM persistence is enabled, this schedules a wear-limited,
    *          deadline-driven EEPROM commit. Call tick() or pollEeprom() until
    *          getEepromStatus() reports a terminal status.
@@ -1727,10 +1731,11 @@ class RV3032 {
   Status getEventFlag(bool& triggered);
   /**
    * @brief Cooperatively clear EVF.
-   * @warning Any Status-register write clears THF and TLF in silicon. If
-   *          either omitted flag is already set at the guard read, the
-   *          operation returns INVALID_PARAM without writing. An assertion
-   *          after the guard read cannot be preserved.
+   * @warning Any Status-register write clears THF and TLF in silicon.
+   *          If no requested flag is set, the job succeeds without writing.
+   *          Otherwise, a set THF or TLF omitted from the request causes
+   *          INVALID_PARAM without a write. A temperature flag that asserts
+   *          after the guard read can still be lost.
    */
   Status clearEventFlag(); ///< Active-only Status W0C operation.
   /**
@@ -1820,10 +1825,11 @@ class RV3032 {
    * @param mask Bit mask of flags to clear (1=clear, 0=leave unchanged)
    * @return IN_PROGRESS when admitted; pollJob() returns the terminal result.
    * @note This is an active-only Status W0C operation.
-   * @warning Any Status-register write clears THF and TLF in silicon. If
-   *          either omitted flag is already set at the guard read, the
-   *          operation returns INVALID_PARAM without writing. An assertion
-   *          after the guard read cannot be preserved. Call only after the
+   * @warning Any Status-register write clears THF and TLF in silicon.
+   *          If no requested flag is set, the job succeeds without writing.
+   *          Otherwise, a set THF or TLF omitted from the request causes
+   *          INVALID_PARAM without a write. A temperature flag that asserts
+   *          after the guard read can still be lost. Call only after the
    *          application handled the corresponding fault/event state.
    */
   Status clearStatus(uint8_t mask);
@@ -1851,10 +1857,11 @@ class RV3032 {
    * @return IN_PROGRESS when admitted; pollJob() returns the terminal result.
    * @note PORF indicates a power-up event occurred. Once confirmed the time is correct,
    *       clear this active-only flag to indicate time validity.
-   * @warning Any Status-register write clears THF and TLF in silicon. If
-   *          either omitted flag is already set at the guard read, the
-   *          operation returns INVALID_PARAM without writing. An assertion
-   *          after the guard read cannot be preserved.
+   * @warning Any Status-register write clears THF and TLF in silicon.
+   *          If no requested flag is set, the job succeeds without writing.
+   *          Otherwise, a set THF or TLF omitted from the request causes
+   *          INVALID_PARAM without a write. A temperature flag that asserts
+   *          after the guard read can still be lost.
    */
   Status clearPowerOnResetFlag();
 
@@ -1864,10 +1871,11 @@ class RV3032 {
    * @return IN_PROGRESS when admitted; pollJob() returns the terminal result.
    * @note VLF is set when a low-voltage event occurs. Once verified, clear this
    *       active-only flag.
-   * @warning Any Status-register write clears THF and TLF in silicon. If
-   *          either omitted flag is already set at the guard read, the
-   *          operation returns INVALID_PARAM without writing. An assertion
-   *          after the guard read cannot be preserved.
+   * @warning Any Status-register write clears THF and TLF in silicon.
+   *          If no requested flag is set, the job succeeds without writing.
+   *          Otherwise, a set THF or TLF omitted from the request causes
+   *          INVALID_PARAM without a write. A temperature flag that asserts
+   *          after the guard read can still be lost.
    */
   Status clearVoltageLowFlag();
 
@@ -2381,8 +2389,6 @@ class RV3032 {
     Status callbackStatus = Status::Ok();
     uint32_t completedAtMs = 0;
     bool callbackInvoked = false;
-    bool deadlineCrossed = false;
-    bool callbackTimeoutViolated = false;
   };
 
   static Status normalizeTransportResult(const Status& status);
@@ -2440,14 +2446,10 @@ class RV3032 {
       uint8_t reg, const uint8_t* buf, size_t len) const;
   Status readRegs(uint8_t reg, uint8_t* buf, size_t len);
   Status writeRegs(uint8_t reg, const uint8_t* buf, size_t len);
-  
-  // Raw register access (no health tracking) - for diagnostics
-  Status _readRegisterRaw(uint8_t reg, uint8_t& value);
 
   // EEPROM operations
   Status processEeprom(uint32_t now_ms, uint8_t maxInstructions, uint8_t& instructionsUsed);
   Status eepromTerminalStatus() const;
-  Status readEepromFlags(bool& busy, bool& failed);
   bool eepromQueueContains(uint8_t reg, uint8_t value) const;
   bool eepromQueuePush(uint8_t reg, uint8_t value);
   bool eepromQueuePop(uint8_t& reg, uint8_t& value);
@@ -2494,10 +2496,8 @@ class RV3032 {
                                    bool& callbackReturnedLate);
   Status cleanupPrimaryCellEnsure(uint32_t operationStart,
                                   uint8_t control1Before,
-                                  bool control1Valid,
                                   bool control1WriteAttempted,
                                   bool accessStateVerified,
-                                  uint8_t activeBefore,
                                   bool activeValid,
                                   uint8_t safeActive,
                                   bool safeValid,

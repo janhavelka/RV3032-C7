@@ -51,8 +51,9 @@ REQUIRED_PACKAGE_FILES = (
     "docs/VERIFICATION.md",
 )
 REQUIRED_EXPORT_EXCLUDES = (
-    ".github/**", ".pio/**", ".venv/**", ".vscode/**", "dist/**", "AGENTS.md",
-    "docs/CODE_AUDIT*.md", "docs/doxygen/**", "docs/extracted-md/**",
+    ".github/**", ".pio/**", ".venv/**", ".vscode/**", "dist/**",
+    "AGENTS.md", "CLAUDE.md", "docs/CODE_AUDIT*.md", "docs/functional-audit-*.md",
+    "docs/doxygen/**", "docs/extracted-md/**",
     "docs/prompts/**", "docs/reports/**", "docs/reference-pdfs/**",
     "docs/**/*.pdf", "idf_component.yml.orig", "test/**",
     "examples/**/build*/**", "examples/**/managed_components/**",
@@ -141,6 +142,7 @@ def source_check() -> int:
     promptset_index = (prompts_dir / "README.md").is_file()
     artifacts = [
         *ROOT.glob("docs/CODE_AUDIT*.md"),
+        *ROOT.glob("docs/functional-audit-*.md"),
         *(path for path in ROOT.glob("docs/prompts/**/*")
           if not (promptset_index and path.parent == prompts_dir
                   and path.suffix == ".md")),
@@ -179,7 +181,7 @@ def source_check() -> int:
     if input_block is None:
         errors.append("Doxyfile INPUT is missing")
     else:
-        for forbidden in ("AGENTS.md", "docs/prompts", "docs/extracted-md", "docs/reports"):
+        for forbidden in ("AGENTS.md", "CLAUDE.md", "docs/prompts", "docs/extracted-md", "docs/reports"):
             if forbidden in input_block.group(0):
                 errors.append(f"Doxyfile INPUT includes internal artifact path {forbidden!r}")
 
@@ -216,14 +218,10 @@ def forbidden_package_path(path: str) -> bool:
     # Defense in depth for repository metadata and broad generated artifacts.
     if path.endswith(".pdf") or fnmatch.fnmatch(path, "docs/CODE_AUDIT*.md"):
         return True
-    if path.startswith((
+    return path.startswith((
         "test/", ".pio/", ".venv/", ".vscode/", ".git/", "dist/", "tmp/",
         "docs/prompts/", "docs/extracted-md/", "docs/reports/", "docs/reference-pdfs/",
-    )):
-        return True
-    if path == "AGENTS.md":
-        return True
-    return path == "idf_component.yml.orig"
+    ))
 
 
 def package_check(archive: pathlib.Path) -> int:

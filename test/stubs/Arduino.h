@@ -1,6 +1,5 @@
 #pragma once
 
-#include <ctype.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -40,8 +39,6 @@ struct ArduinoStubPin {
   int level = HIGH;
   bool heldLow = false;
   uint32_t lowReadsRemaining = 0;
-  uint32_t readCalls = 0;
-  uint32_t lowWrites = 0;
 };
 inline ArduinoStubPin arduinoStubPins[64];
 inline uint32_t arduinoStubActiveHighWrites = 0;
@@ -54,12 +51,10 @@ inline void pinMode(int pin, int mode) { arduinoStubPins[pin].mode = mode; }
 inline void digitalWrite(int pin, int value) {
   auto& state = arduinoStubPins[pin];
   state.level = value;
-  if (value == LOW) ++state.lowWrites;
   if (value == HIGH && state.mode == OUTPUT) ++arduinoStubActiveHighWrites;
 }
 inline int digitalRead(int pin) {
   auto& state = arduinoStubPins[pin];
-  ++state.readCalls;
   if (state.heldLow) return LOW;
   if (state.lowReadsRemaining > 0) {
     --state.lowReadsRemaining;
@@ -69,72 +64,6 @@ inline int digitalRead(int pin) {
 }
 
 inline void yield() {}
-
-#ifndef F
-#define F(value) value
-#endif
-
-class String {
- public:
-  String() = default;
-  String(const char* value) : _value(value == nullptr ? "" : value) {}
-  String(const std::string& value) : _value(value) {}
-
-  size_t length() const { return _value.length(); }
-  const char* c_str() const { return _value.c_str(); }
-  char operator[](size_t index) const { return _value[index]; }
-  bool reserve(size_t capacity) {
-    _value.reserve(capacity);
-    return true;
-  }
-  void remove(size_t index) {
-    if (index < _value.length()) {
-      _value.erase(index);
-    }
-  }
-  void trim() {
-    size_t first = 0;
-    while (first < _value.length() &&
-           isspace(static_cast<unsigned char>(_value[first])) != 0) {
-      ++first;
-    }
-    size_t last = _value.length();
-    while (last > first &&
-           isspace(static_cast<unsigned char>(_value[last - 1U])) != 0) {
-      --last;
-    }
-    _value = _value.substr(first, last - first);
-  }
-  String substring(size_t start) const {
-    return start < _value.length() ? String(_value.substr(start)) : String();
-  }
-  String substring(size_t start, size_t end) const {
-    if (start >= _value.length() || end <= start) {
-      return String();
-    }
-    return String(_value.substr(start, end - start));
-  }
-  void toLowerCase() {
-    for (char& c : _value) {
-      c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    }
-  }
-  String& operator=(const char* value) {
-    _value = value == nullptr ? "" : value;
-    return *this;
-  }
-  String& operator+=(char value) {
-    _value += value;
-    return *this;
-  }
-  bool operator==(const char* other) const {
-    return _value == (other == nullptr ? "" : other);
-  }
-  bool operator!=(const char* other) const { return !(*this == other); }
-
- private:
-  std::string _value;
-};
 
 class HardwareSerial {
  public:
@@ -160,7 +89,6 @@ class HardwareSerial {
     return static_cast<unsigned char>(_input[_readIndex++]);
   }
   void begin(uint32_t) {}
-  void flush() {}
   explicit operator bool() const { return true; }
 
   void printf(const char* format, ...) {
@@ -179,24 +107,7 @@ class HardwareSerial {
   void print(const char* value) {
     if (value != nullptr) _output += value;
   }
-  void print(char value) { _output += value; }
-  void print(const String& value) { _output += value.c_str(); }
-  template <typename T>
-  void print(const T&) {}
   void println(const char* value) {
-    print(value);
-    _output += '\n';
-  }
-  void println(char value) {
-    print(value);
-    _output += '\n';
-  }
-  void println(const String& value) {
-    print(value);
-    _output += '\n';
-  }
-  template <typename T>
-  void println(const T& value) {
     print(value);
     _output += '\n';
   }

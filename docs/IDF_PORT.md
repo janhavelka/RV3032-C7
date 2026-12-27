@@ -179,26 +179,25 @@ if (rtc.isOrdinaryJobBusy()) {
 Choose exactly one surface per owner-loop iteration. Do not poll EEPROM in the
 same iteration in which an ordinary job terminates and may enqueue persistence.
 A budget of one therefore guarantees at most one library transport callback in
-that owner pass. `Status tick(uint32_t nowMs)` is only the one-instruction
-scheduler for generic persistence. It returns
-`NOT_INITIALIZED`, ordinary-job `BUSY`, progress, or cached terminal EEPROM
-status; the integration must observe or explicitly discard that result.
+that owner pass. `tick(nowMs)` polls generic persistence with a budget of
+one. Check for precondition errors, progress, an item failure or the cached
+batch result. A failed item can leave other entries queued.
 
-Staged timer, periodic-update, backup, CLKOUT, and temperature-event jobs expose
-`ConfigurationJobReport`. Keep their exact terminal Status and separate
-operation/cleanup evidence together; do not infer success from an ACK or queue
-persistence before requested-state readback. A requested mutation is one
-physical attempt and is never retried. Backup admission additionally uses
-`4 * i2cTimeoutMs + activationMs + 1`, with 2 ms for disabled-to-Direct and
-10 ms for disabled-to-Level, and waits after callback completion without I/O.
+Staged timer, periodic-update, backup, CLKOUT and temperature-event jobs
+expose `ConfigurationJobReport`. Keep the terminal status and separate
+operation and cleanup evidence. Each requested write has one physical
+attempt. Backup admission reserves `4 * i2cTimeoutMs + activationMs + 1`
+ms using the requested mode (Off 0, Direct 2, Level 10 ms). The first poll
+checks BSIE. The job waits after write completion only when switching
+from disabled to Direct or Level.
 
-CLKOUT persistence is a two-surface operation. Active job success proves C0,
-C2, and C3 mirrors only. When `enableEepromWrites` is true, keep ownership and
-poll the generic EEPROM surface until its separate terminal success. Enable-only
-changes queue C0; legacy-frequency and complete-configuration changes queue
-C0/C2/C3. On cold power-up, wait for EEbusy to clear before relying on a custom
-stored CLKOUT selection; the POR refresh takes approximately 66 ms. The pin is
-LOW in VBACKUP regardless of the selected frequency.
+With `enableEepromWrites`, the CLKOUT enable-only job queues C0 on a
+successful write callback without active readback. Frequency and full
+configuration jobs verify active C0..C3, preserving C1, before queuing
+C0/C2/C3. Poll generic EEPROM to terminal success for durable proof. On
+cold power-up, wait for EEbusy to clear before relying on a stored CLKOUT
+selection. The POR refresh takes approximately 66 ms. The pin is LOW in
+VBACKUP regardless of the selected frequency.
 
 Before live reconfiguration, the application owner uses `disable interrupt ->
 consume/clear flag if appropriate -> configure -> enable`. The corresponding

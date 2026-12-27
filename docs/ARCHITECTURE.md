@@ -74,28 +74,31 @@ driver's elapsed-time check, provided the applicable phase and whole-operation
 deadlines have not been reached. Those deadlines are exclusive. An adapter
 may impose a stricter local deadline and return a timeout earlier.
 
-The example Wire adapter, validated with Arduino-ESP32 3.3.11, applies only the
-remaining part of one callback deadline before each potentially blocking phase
-and restores the previous Wire timeout by RAII. `endTransmission(false)` only
-stages the repeated-start transfer; the combined operation executes in the
-final-stop `requestFrom(..., true)`. A short staging write is never retried and
-is closed by exactly one bounded final STOP so it cannot strand Wire ownership.
-`requestFrom()` exposes a byte count, not the backend error. Zero or partial
-reads therefore return `I2C_ERROR` with that count; only an explicit transport
-address-NACK result is mapped to `DEVICE_NOT_FOUND` by `probe()`/`recover()`.
+The Arduino-ESP32 3.3.11 Wire adapter shares a deadline across blocking
+phases and restores the previous timeout. It requires more than 1 ms to
+start. `endTransmission(false)` stages a repeated start and the combined
+transfer runs in `requestFrom(..., true)`. If staging fails, the adapter
+flushes the unsent payload and calls `endTransmission(true)` to release
+the mutex. After expiry it allows 1 ms for that release. A blocking call
+can return late, at which point the adapter reports `I2C_TIMEOUT`.
+
+Within the deadline, zero or partial reads return `I2C_ERROR` with the
+byte count because Wire hides the backend error. Only an explicit address
+NACK maps to `DEVICE_NOT_FOUND` in `probe()` or `recover()`.
 
 ## Execution forms
 
-Single-transfer reads and writes can complete synchronously. Work requiring
-more than one transfer uses the one fixed-capacity job engine:
+Single-transfer operations can complete synchronously. Explicit primary-cell
+ensure is the only synchronous multi-transfer operation. Other work uses
+two cooperative paths with separate fixed storage.
 
 - `start...Job()` validates and admits work without I2C.
 - `pollJob(nowMs, budget, used)` advances at most `budget` callbacks.
 - `pollEeprom(nowMs, budget, used)` advances optional queued persistence with
   the same instruction accounting.
-- `Status tick(nowMs)` delegates exactly to the persistence poller with a
-  budget of one. It returns precondition, progress, or cached terminal status
-  and does not poll ordinary jobs.
+- `tick(nowMs)` calls the persistence poller with a budget of one. It
+  reports precondition errors, progress, item failures or the cached batch
+  result. It never polls ordinary jobs.
 
 A budget of zero performs no callback. A resource owner can pass one so that
 one owner poll performs at most one transport callback. Wait states consume no
@@ -106,10 +109,10 @@ between instructions; without that hook it conservatively charges each callback
 its exact supplied timeout before deciding whether another may start. Deadlines
 are exclusive. The timed transport owner clips each callback timeout to the
 remaining interval minus one millisecond and checks completion immediately.
-A callback exceeding its supplied timeout becomes `I2C_TIMEOUT`; a late result
-cannot advance normal success. When a mutating callback was dispatched, the
-state machine may advance only into its existing readback reconciliation or
-bounded cleanup path, never into a replay of that mutation.
+With a clock hook, an overrun counts as `I2C_TIMEOUT` in health unless the
+callback violated the status contract. After a dispatched mutation the
+driver can still reconcile it through the operation's existing readback
+path or perform bounded cleanup. It never replays the mutation.
 
 Admission rejects a whole-operation budget that cannot execute the fixed
 callback sequence under these rules. With a live clock hook, a two-transfer
@@ -119,14 +122,15 @@ all seven callbacks and its shared mutation cutoff. Rejection performs zero I/O.
 
 ## Staged configuration and reconciliation
 
-Timer, periodic update, backup, CLKOUT, and temperature events are distinct
-fixed-state owners. Each publishes one `ConfigurationJobReport` with separate
-first forward-operation and first cleanup/reconciliation status, a Boolean set
-only by actual requested-write dispatch, and one verified terminal state:
-`UNCHANGED`, `REQUESTED_VERIFIED`, `SAFE_DISABLED_VERIFIED`, or `UNKNOWN`.
-Requested writes are one physical attempt and are never replayed. Generic
-configuration persistence is admitted only after exact requested-state
-readback and an `OK` forward operation.
+The staged timer, periodic update, backup, CLKOUT frequency and configuration,
+and temperature event jobs each publish one `ConfigurationJobReport`.
+It records the first operation and cleanup errors and whether a requested
+write was attempted. The terminal state is `UNCHANGED`, `REQUESTED_VERIFIED`,
+`SAFE_DISABLED_VERIFIED` or `UNKNOWN`.
+Requested writes have one physical attempt. Of these staged jobs, backup
+and CLKOUT can enqueue persistence after requested-state readback and an
+`OK` forward operation. The enable-only CLKOUT setter uses the simpler
+register update path described below.
 
 Timer, periodic-update, CLKOUT, and temperature-event failures enter their
 bounded safe-disable owner after mutation. The safe gates are TE=0, UIE=0,
@@ -160,8 +164,10 @@ write, and proves requested/original/unknown state by exact implemented-bit
 readback. Disabled-to-Direct cannot complete before 2 ms after write callback
 completion; disabled-to-Level cannot complete before 10 ms. Admission requires
 the exclusive interval `4 * i2cTimeoutMs + activationMs + 1`, through 1000 ms.
-The wait state performs no callback. Software register proof is not physical
-retention, voltage/topology safety, or measured board timing evidence.
+The requested mode determines the allowance before any I/O (0, 2 or 10 ms
+for Off, Direct or Level). Polling checks BSIE before accessing the PMU.
+The activation wait consumes no callbacks. Register readback cannot prove
+physical retention, electrical safety or board timing.
 The default `BackupChargePolicy::REQUIRE_CHARGER_OFF` rejects changing to
 Direct/Level when TCM is nonzero. Re-requesting the current mode succeeds
 without an active PMU write. Changing modes while preserving TCM requires the caller's explicit
@@ -190,18 +196,9 @@ UIE represents update-event enable. UIE=0 produces neither new UF nor the INT
 event and therefore provides no UF-polling-only mode. Periodic reconfiguration
 does not implicitly clear an already latched UF.
 
-At a hard persistence deadline, no new callback is started. If cleanup remains
-unverified, the terminal result is `EEPROM_CLEANUP_FAILED`; queued persistence
-items are cancelled rather than executed against uncertain C0/Control 1 state.
-The application chooses the intended C0 and explicitly admits the bounded
-recovery job before re-admitting persistence.
-
-Control register read-modify-write operations, flag clears, timer programming,
-calendar composites, staged CLKOUT/temperature configuration, large RAM writes,
-and all indirect persistence use this engine. CLKOUT reconfiguration first
-proves interrupt-controlled output inactive and stops direct output before
-changing FD/HFD/OS. Temperature configuration disables detection while changing
-thresholds. There is no second asynchronous scheduler.
+Staged CLKOUT jobs check that interrupt-controlled output is inactive and
+stop direct output before changing FD, HFD or OS. Temperature configuration
+disables detection while changing thresholds.
 
 The example CLI likewise has one owner. Its sole line reader discards an
 overlength line through its terminator, numeric tokens are strict and
@@ -234,13 +231,12 @@ result records whether those flags were set before the write. Possibly
 committed calendar or Status writes are reconciled by readback and are never
 replayed.
 
-The simple AF, TF, UF, EVF, PORF, and VLF clearers use a different guarded
-contract: any Status-register write clears THF and TLF in silicon. If either
-omitted flag is already set at the guard read, the operation returns
-`INVALID_PARAM` without writing. An assertion after the guard read cannot be
-preserved. The verified calendar-set job does not take that exit; its public
-name promises PORF/VLF clearing and its `VerifiedTimeSetReport` captures the
-pre-clear THF/TLF evidence.
+Any Status-register write clears THF and TLF. Simple clearers first check
+whether a requested flag is set. If none is set they succeed without a
+write. Otherwise, a set THF or TLF omitted from the request causes
+`INVALID_PARAM` without writing. A temperature flag asserted after the guard
+read can still be lost. The verified calendar setter deliberately clears
+PORF/VLF and captures the pre-clear THF/TLF in `VerifiedTimeSetReport`.
 
 The temperature registers have no shadow latch. `readTemperatureC()` remains a
 single-transfer convenience API, while `startReadCoherentTemperatureJob()`
@@ -262,10 +258,10 @@ copies stored EEPROM into the mirrors
 after approximately 66 ms, and the automatic date-increment refresh can later
 replace active-only values while EERD=0. CLKOUT is forced LOW in VBACKUP.
 
-`setClkoutEnabled()` hands only C0 to persistence. The legacy frequency and
-complete configuration jobs hand exactly C0, C2, and C3 to the queue after
-requested active-state proof; C1 is preserved in the active burst but is never
-a CLKOUT persistence item. CLKIE, CLKF, Clock Interrupt Mask, and CLKDE remain
+With persistence enabled, `setClkoutEnabled()` queues C0 after a successful
+write callback without active readback. The frequency and complete
+configuration jobs verify the active burst, including preserved C1, before
+queuing C0, C2 and C3. CLKIE, CLKF, Clock Interrupt Mask, and CLKDE remain
 active-only. Ordinary job completion and generic EEPROM completion are separate
 terminal evidence boundaries.
 
@@ -279,7 +275,7 @@ active value but before writing it. Duplicate coalescing compares only with the
 newest pending value for the same address, so FIFO final-state intent is not
 lost. Persistent inspection is available even while writes are disabled.
 
-The shared persistence protocol:
+Cooperative EEPROM operations use the following sequence.
 
 1. saves Control 1 and enables EERD with readback verification;
 2. proves EEPROM idle, reads active C0, and installs a safe temporary C0;
@@ -302,22 +298,24 @@ proven bytes.
 
 Typed persistent reports keep `operationStatus`, `cleanupStatus`, durable
 content proof, and partial byte counts separate. Directly established proof is
-not erased by a later C0/Control 1 cleanup failure. Generic queue batches latch
-the first forward and cleanup statuses into cached diagnostic fields before
-clearing each item. Cleanup failure has terminal semantic precedence and leaves
-both exact causes observable until a new batch, `begin()`, or `end()`. It
-cancels remaining entries only when C0/Control 1 access state is unproven;
-auxiliary cleanup errors with exact access-state proof retain later items.
+not erased by a later C0/Control 1 cleanup failure. Generic queue batches
+retain the first forward and cleanup errors until a new batch, `begin()`
+or `end()`. Cleanup errors take precedence in the terminal batch status.
 
-Every budgeted queue loop refreshes elapsed time between callbacks (or charges
-the configured callback bound when no clock hook exists), so a larger budget
-cannot cross a mutation cutoff and start WRITE_ONE. The configured EEPROM
-timeout is the busy-poll window after the mandatory 10 ms write settle. An
-ordinary item failure pauses at its boundary and remains the first batch
-operation error
-while later queued items can be advanced. An auxiliary cleanup failure behaves
-the same after exact access-state proof. Cleanup failure cancels the remaining
-queue only when safe C0/Control 1 state is unproven.
+Ordinary failures pause the queue at the item boundary. Later items can
+still run if C0 and Control 1 were verified, even if a cleanup callback
+reported an error. Two cases discard all remaining items.
+
+- If cleanup cannot prove the access state, the driver reports
+  `EEPROM_CLEANUP_FAILED` and latches the need for recovery.
+- Reaching the whole-item deadline cancels the rest of the batch even
+  during the final settle. With access already verified, expiry alone
+  produces `TIMEOUT` and leaves the recovery latch clear.
+
+The queue refreshes elapsed time between callbacks or charges the supplied
+timeout when no clock hook exists. It checks the mutation cutoff before
+WRITE_ONE. The configured EEPROM busy-poll window starts after the driver's
+10 ms post-write wait.
 
 The final cleanup reserve is derived as
 `250 ms + 6 * i2cTimeoutMs + 10 ms`. The final interval covers worst-case
@@ -451,12 +449,10 @@ requires out-of-band service.
 
 ## Internal ownership and reuse
 
-Terminal bookkeeping has one owner: finishing a job stores its exact terminal
-`Status`, records the completed kind, and returns the same value to the caller.
-The five configuration-result getters share one availability/copy path, so a
-typed report and its returned terminal status cannot drift. Single-bit register
-read/update helpers likewise preserve the existing tracked transport and
-quiescence owners instead of duplicating read-modify-write policy in each API.
+Job completion stores the exact terminal `Status` and completed kind.
+Configuration and access-recovery result getters share the same checks and
+report-copy logic. Single-bit register helpers share the tracked transport
+and quiescence checks.
 
 Persistent work keeps one evidence-copy path for typed read/write reports and
 one terminal-precedence rule for the generic queue: cleanup failure has
@@ -472,10 +468,10 @@ deadline applies, and which evidence survives cleanup. Replacing those owners
 with a generic registry or retry framework would hide safety-significant
 differences.
 
-Example integration follows the same rule. The CLI directly composes the
-board, transport, scanner, parser, shell, style, and logging helpers. The
-scanner borrows one scoped Wire timeout and restores the application value; it
-does not own recovery or another bus abstraction.
+The Arduino and native ESP-IDF shells own their buses and consoles. They
+provide clock, console, scanner and version callbacks to the shared
+`Rv3032Cli` engine. The Arduino scanner temporarily changes the Wire
+timeout and restores the previous value when it returns.
 
 ## Memory and concurrency
 

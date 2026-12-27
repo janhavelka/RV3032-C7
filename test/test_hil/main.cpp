@@ -16,7 +16,6 @@ struct TransportOwner {
   uint32_t writes = 0;
   uint32_t writeOneCommands = 0;
   uint8_t failReads = 0;
-  uint8_t failWrites = 0;
 };
 
 struct TestStats {
@@ -37,11 +36,6 @@ RV3032::Status ownerWrite(uint8_t address, const uint8_t* data, size_t length,
       data[0] == RV3032::cmd::REG_EE_COMMAND &&
       data[1] == RV3032::cmd::EEPROM_CMD_WRITE_ONE) {
     ++owner->writeOneCommands;
-  }
-  if (owner->failWrites > 0U) {
-    --owner->failWrites;
-    return RV3032::Status::Error(RV3032::Err::I2C_NACK_DATA,
-                                 "injected write NACK");
   }
   return transport::wireWrite(address, data, length, timeoutMs, owner->wire);
 }

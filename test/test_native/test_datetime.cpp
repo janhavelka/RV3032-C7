@@ -256,39 +256,27 @@ bool isAllowedTransportStatus(RV3032::Err code) {
 }
 
 [[maybe_unused]] void compileMaintainedReadmePollingSnippets(
-    RV3032::RV3032& rtc, RV3032::NowMsFn nowMs,
-    const RV3032::DateTime& value, uint8_t offset, uint8_t length,
-    const uint8_t* data) {
-  {
-    const uint32_t now = nowMs(nullptr);
-    RV3032::Status persistence = rtc.tick(now);
-    uint8_t used = 0;
-    RV3032::Status job = RV3032::Status::Ok();
-    if (rtc.isOrdinaryJobBusy()) {
-      job = rtc.pollJob(now, 1, used);
-    }
-    (void)persistence;
-    (void)job;
-  }
-  {
-    const uint32_t now = nowMs(nullptr);
-    (void)rtc.startReadTimeSnapshotJob(now, 100);
-    (void)rtc.startSetTimeAndClearInvalidFlagsVerifiedJob(value, now, 250);
+    RV3032::RV3032& rtc, const RV3032::DateTime& value,
+    uint8_t offset, uint8_t length, const uint8_t* data) {
+  const uint32_t now = millis();
+  if (rtc.isOrdinaryJobBusy()) {
     uint8_t used = 0;
     (void)rtc.pollJob(now, 1, used);
+  } else if (rtc.isEepromPollable()) {
+    (void)rtc.tick(now);
   }
-  {
-    const uint32_t now = nowMs(nullptr);
-    (void)rtc.startReadConfigurationEepromJob(
-        RV3032::ConfigurationEepromRegister::PMU, now);
-    (void)rtc.startReadUserEepromJob(offset, length, now);
-    (void)rtc.startWriteUserEepromJob(offset, data, length, now, 4000);
-  }
-  {
-    const uint32_t now = nowMs(nullptr);
-    (void)rtc.startSetBackupSwitchModeJob(
-        RV3032::BackupSwitchMode::Level, now);
-  }
+
+  (void)rtc.startReadTimeSnapshotJob(now);
+  RV3032::TimeSnapshot snapshot{};
+  (void)rtc.getReadTimeSnapshotJobResult(snapshot);
+  (void)rtc.startSetTimeAndClearInvalidFlagsVerifiedJob(value, now);
+  RV3032::VerifiedTimeSetReport report{};
+  (void)rtc.getSetTimeAndClearInvalidFlagsVerifiedJobResult(report);
+  (void)rtc.startReadConfigurationEepromJob(
+      RV3032::ConfigurationEepromRegister::PMU, now);
+  (void)rtc.startReadUserEepromJob(offset, length, now);
+  (void)rtc.startWriteUserEepromJob(offset, data, length, now);
+  (void)rtc.startSetBackupSwitchModeJob(RV3032::BackupSwitchMode::Level, now);
 }
 
 size_t countWritesTo(const FakeRv3032& fake, uint8_t reg) {
@@ -10399,9 +10387,9 @@ void test_cli_command_transcripts_and_callback_counts() {
       "  \033[36mclkout_freq [0..3]              \033[0m - Set clock frequency (no args = show)\n"
       "  \033[36moffset [ppm]                    \033[0m - Read or set frequency offset\n"
       "  \033[36mevi                             \033[0m - Show EVI config\n"
-      "  \033[36mevi edge [0|1]                  \033[0m - Set/read EVI edge (0=falling,1=rising)\n"
-      "  \033[36mevi debounce [0..3]             \033[0m - Set/read EVI debounce\n"
-      "  \033[36mevi overwrite [0|1]             \033[0m - Set/read EVI overwrite\n"
+      "  \033[36mevi edge <0|1>                  \033[0m - Set EVI edge (0=falling,1=rising)\n"
+      "  \033[36mevi debounce <0..3>             \033[0m - Set EVI debounce\n"
+      "  \033[36mevi overwrite <0|1>             \033[0m - Set EVI overwrite\n"
       "  \033[36mts <tlow|thigh|evi>             \033[0m - Read decoded timestamp block\n"
       "  \033[36mts_reset <tlow|thigh|evi>       \033[0m - Reset timestamp block\n"
       "\n"
@@ -10936,13 +10924,13 @@ void test_cli_command_transcripts_and_callback_counts() {
       {"timer 0 2 1", 0, 0, TIMER_0_2_1_OUTPUT},
       {"timer 1 2 0 trailing", 0, 0, TIMER_0_2_1_OUTPUT},
       {"evi edge 2", 0, 0,
-       "\033[31m[E]\033[0m Usage: evi edge [0|1]\n"
+       "\033[31m[E]\033[0m Usage: evi edge <0|1>\n"
        "> "},
       {"evi debounce 4", 0, 0,
-       "\033[31m[E]\033[0m Usage: evi debounce [0..3]\n"
+       "\033[31m[E]\033[0m Usage: evi debounce <0..3>\n"
        "> "},
       {"evi overwrite 2", 0, 0,
-       "\033[31m[E]\033[0m Usage: evi overwrite [0|1]\n"
+       "\033[31m[E]\033[0m Usage: evi overwrite <0|1>\n"
        "> "},
       {"status_clear 0x0F", 0, 0,
        "\033[31m[E]\033[0m Usage: status_clear <decimal mask 0..255>\n"

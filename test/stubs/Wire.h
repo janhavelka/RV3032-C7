@@ -27,7 +27,6 @@ class TwoWire {
     physicalWriteHook = nullptr;
     physicalWriteReadHook = nullptr;
     beginResult = true;
-    setClockResult = true;
     beginCalls = 0;
     beginFrequency = 0;
     setClockCalls = 0;
@@ -44,7 +43,6 @@ class TwoWire {
     availableLength = SIZE_MAX;
     readFailureIndex = SIZE_MAX;
     beginDurationMs = 0;
-    writeDurationMs = 0;
     endDurationMs = 0;
     requestDurationMs = 0;
     endResultCount = 0;
@@ -56,11 +54,6 @@ class TwoWire {
     lastPhysicalTxLength = 0;
   }
 
-  bool begin(int, int) {
-    ++beginCalls;
-    return beginResult;
-  }
-
   bool begin(int, int, uint32_t frequency) {
     ++beginCalls;
     beginFrequency = frequency;
@@ -68,7 +61,7 @@ class TwoWire {
   }
   bool setClock(uint32_t) {
     ++setClockCalls;
-    return setClockResult;
+    return true;
   }
   void setTimeOut(uint16_t timeoutMs) {
     configuredTimeoutMs = timeoutMs;
@@ -86,7 +79,6 @@ class TwoWire {
   size_t write(const uint8_t* data, size_t len) {
     ++writeCalls;
     record(Call::WRITE);
-    arduinoStubMillis += writeDurationMs;
     size_t accepted = len < stagedLengthLimit ? len : stagedLengthLimit;
     const size_t remaining = sizeof(stagedData) - stagedLength;
     if (accepted > remaining) accepted = remaining;
@@ -163,7 +155,6 @@ class TwoWire {
   uint8_t (*physicalWriteHook)(uint8_t, const uint8_t*, size_t, uint16_t) = nullptr;
   size_t (*physicalWriteReadHook)(uint8_t, const uint8_t*, size_t, uint8_t*, size_t, uint16_t) = nullptr;
   uint8_t transmissionAddress = 0;
-  bool setClockResult = true;
   uint32_t beginCalls = 0;
   uint32_t beginFrequency = 0;
   uint32_t setClockCalls = 0;
@@ -180,7 +171,6 @@ class TwoWire {
   size_t availableLength = SIZE_MAX;
   size_t readFailureIndex = SIZE_MAX;
   uint32_t beginDurationMs = 0;
-  uint32_t writeDurationMs = 0;
   uint32_t endDurationMs = 0;
   uint32_t requestDurationMs = 0;
   uint8_t endResults[MAX_LOG] = {};

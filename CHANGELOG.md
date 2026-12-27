@@ -9,17 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A C++17 component for ESP32-S2 and ESP32-S3 declares ESP-IDF 6.0.1 or later.
-  CI builds the native example with `idf.py` 6.0.1 from the checkout and the
-  validated PlatformIO archive for both targets. A separate ESP32-S3
-  application also linked the packaged root component.
-- The native example shares the Arduino example's fixed-buffer CLI and
-  exposes it over USB CDC on ESP32-S2 and USB Serial/JTAG on ESP32-S3.
-  Arduino command behavior is unchanged. The native `version` command
-  reports the example build and library version separately.
-  Host tests exercise the driver with the application's single-attempt I2C
-  adapter. Physical console I/O, hardware-in-the-loop tests and stack
-  high-water measurements remain unverified for the native example.
+- Native C++17 component for ESP32-S2 and ESP32-S3 with ESP-IDF 6.0.1
+  or later. CI builds the example with `idf.py` 6.0.1 from the checkout
+  and the validated PlatformIO archive for both targets.
+- Shared fixed-buffer CLI for Arduino and native ESP-IDF. The native
+  example uses USB CDC on S2 and USB Serial/JTAG on S3. Its `version`
+  command reports the application and library versions separately.
+- Host tests for the native I2C adapter. Physical console I/O, hardware
+  tests and stack high-water measurements remain pending on native ESP-IDF.
 
 ### Changed
 
@@ -29,7 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The PlatformIO package includes the native component and example and lists
   `espidf` in its metadata. PlatformIO `framework = espidf` builds remain
   untested. Package validation checks the component manifest and example
-  files and rejects generated ESP-IDF files and repository-only prompts.
+  files and excludes generated ESP-IDF files, repository instructions,
+  prompts and audit reports.
 - Author, copyright and contact metadata now consistently identify
   THYMOS Solution s.r.o., Jan Havelka and info@thymos.cz.
 
@@ -39,6 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consumed ESYN one-shot. After interrupt guards pass, an armed ESYN ends
   a change with `BUSY` or a match with `OK`, both without writing. Configure
   these fields before arming synchronization.
+- The autonomous HIL harness skips the EVI mutation test when ESYN is
+  already armed. It verifies restored EVI settings before resetting the
+  timestamp or re-enabling EIE.
+- CLI help now shows the required values for `evi edge`, `evi debounce`
+  and `evi overwrite`. Bare `evi` reads the configuration.
+- Corrected the polling example and documentation of Status flag side
+  effects, CLKOUT verification, EEPROM deadlines and Wire timeout reporting.
 - The Arduino CLI accepts new commands after a pending operation finishes
   even if the USB receive queue was temporarily unavailable.
 - The ESP32-S2 native console checks USB endpoint space before writing
@@ -48,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `generate_version.py` now also runs as a `post:` script and adds the build
   time and commit to project sources only. Without the `post:` entry it warns
   and keeps the old global defines.
+
+### Removed
+
+- Completed ESYN prompt set and dated audit reports. Git history retains them.
+- Redundant private driver checks and wrappers, unused test stubs and
+  counters, and a dormant HIL transcript rewrite path.
 
 ## [3.1.0] - 2026-09-12
 

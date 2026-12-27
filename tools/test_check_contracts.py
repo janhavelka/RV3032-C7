@@ -292,7 +292,8 @@ class PackageChecks(unittest.TestCase):
     def test_completed_reports_cannot_return_to_source_or_package(self):
         artifacts = (
             "docs/CODE_AUDIT.md", "docs/CODE_AUDIT_RESOLUTION.md",
-            "docs/CODE_AUDIT_FOLLOWUP.md", "docs/prompts/review.md",
+            "docs/CODE_AUDIT_FOLLOWUP.md", "docs/functional-audit-2026-12-25.md",
+            "docs/prompts/review.md",
             "docs/extracted-md/manual/chapter.md", "docs/reports/HIL_SUMMARY.md",
             "docs/reports/nested/session.csv",
         )
@@ -313,6 +314,8 @@ class PackageChecks(unittest.TestCase):
                         self.assertIn(f"completed workflow artifact remains: {rel}", output.getvalue())
                         self.assertTrue(package.forbidden_package_path(rel))
                         target.unlink()
+        for rel in ("AGENTS.md", "CLAUDE.md"):
+            self.assertTrue(package.forbidden_package_path(rel))
         self.assertIn("docs/VERIFICATION.md", package.REQUIRED_SOURCE_FILES)
         self.assertIn("docs/VERIFICATION.md", package.REQUIRED_PACKAGE_FILES)
         self.assertFalse(package.forbidden_package_path("docs/VERIFICATION.md"))

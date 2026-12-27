@@ -134,7 +134,6 @@ bool Engine::operationAccepted(const char* name, const RV3032::Status& status) {
     _pending = PendingOperation{};
     _pending.surface = PendingSurface::ORDINARY_JOB;
     _pending.name = name;
-    _pending.ordinaryStatus = RV3032::Status::Ok();
     _pending.lastStatus = status;
     _pending.startedMs = _hooks.nowMs(_hooks.user);
     return true;
@@ -519,9 +518,9 @@ void Engine::printHelp() {
   printHelpItem("clkout_freq [0..3]", "Set clock frequency (no args = show)");
   printHelpItem("offset [ppm]", "Read or set frequency offset");
   printHelpItem("evi", "Show EVI config");
-  printHelpItem("evi edge [0|1]", "Set/read EVI edge (0=falling,1=rising)");
-  printHelpItem("evi debounce [0..3]", "Set/read EVI debounce");
-  printHelpItem("evi overwrite [0|1]", "Set/read EVI overwrite");
+  printHelpItem("evi edge <0|1>", "Set EVI edge (0=falling,1=rising)");
+  printHelpItem("evi debounce <0..3>", "Set EVI debounce");
+  printHelpItem("evi overwrite <0|1>", "Set EVI overwrite");
   printHelpItem("ts <tlow|thigh|evi>", "Read decoded timestamp block");
   printHelpItem("ts_reset <tlow|thigh|evi>", "Reset timestamp block");
 
@@ -1091,7 +1090,7 @@ void Engine::cmdEvi(const Arguments& args) {
   if (equalsIgnoreCase(sub, "edge")) {
     bool rising = false;
     if (!cmd::parseBool01Token(args.values[1], rising)) {
-      LOGE("Usage: evi edge [0|1]");
+      LOGE("Usage: evi edge <0|1>");
       return;
     }
     RV3032::Status st = _rtc.setEviEdge(rising);
@@ -1107,7 +1106,7 @@ void Engine::cmdEvi(const Arguments& args) {
   if (equalsIgnoreCase(sub, "debounce")) {
     uint8_t value = 0;
     if (!cmd::parseU8Token(args.values[1], value) || value > 3U) {
-      LOGE("Usage: evi debounce [0..3]");
+      LOGE("Usage: evi debounce <0..3>");
       return;
     }
     RV3032::Status st = _rtc.setEviDebounce(
@@ -1124,7 +1123,7 @@ void Engine::cmdEvi(const Arguments& args) {
   if (equalsIgnoreCase(sub, "overwrite")) {
     bool overwrite = false;
     if (!cmd::parseBool01Token(args.values[1], overwrite)) {
-      LOGE("Usage: evi overwrite [0|1]");
+      LOGE("Usage: evi overwrite <0|1>");
       return;
     }
     RV3032::Status st = _rtc.setEviOverwrite(overwrite);
@@ -1137,7 +1136,7 @@ void Engine::cmdEvi(const Arguments& args) {
     return;
   }
 
-  LOGE("Usage: evi [edge|debounce|overwrite] ...");
+  LOGE("Usage: evi <edge|debounce|overwrite> <value>");
 }
 
 void Engine::cmdStatusf() {
@@ -1161,11 +1160,6 @@ void Engine::cmdStatusf() {
 }
 
 void Engine::cmdStatusClear(const Arguments& args) {
-  if (args.count == 0) {
-    LOGE("Usage: status_clear <decimal mask 0..255>");
-    return;
-  }
-
   uint8_t mask = 0;
   if (args.count != 1 ||
       !cmd::parseU8Token(args.values[0], mask)) {
@@ -1416,7 +1410,7 @@ void Engine::cmdEeprom() {
 }
 
 /**
- * @brief Handle the read-only 'backup' battery-backup PMU diagnostic.
+ * @brief Show active PMU and backup status or request a backup mode change.
  */
 void Engine::cmdBackup(const char* modeArg, bool hasArgument) {
   if (!hasArgument || equalsIgnoreCase(modeArg, "status")) {
@@ -2024,7 +2018,7 @@ void Engine::cmdStressMix(const Arguments& args) {
   uint32_t successAfter = _rtc.totalSuccess();
   uint32_t failureAfter = _rtc.totalFailures();
 
-  // Note: some operations do multiple I2C calls, so we can't predict exact count
+  // A tracked read can succeed even when decoding its result fails.
   print("Success delta: %s+%lu%s (ops had %d %sOK%s results)\n",
         COLOR_GREEN,
         static_cast<unsigned long>(successAfter - successBefore),

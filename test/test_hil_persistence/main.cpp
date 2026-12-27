@@ -1,7 +1,6 @@
 #include <Arduino.h>
 #include <Wire.h>
 
-#include <cmath>
 #include <cstring>
 
 #include "RV3032/CommandTable.h"
@@ -23,8 +22,6 @@ constexpr float OFFSET_STEP_PPM = 0.238418579F;
 
 struct TransportOwner {
   TwoWire* wire = nullptr;
-  uint32_t reads = 0;
-  uint32_t writes = 0;
   uint8_t writeOneCommands = 0;
 };
 
@@ -53,7 +50,6 @@ bool before(uint32_t deadlineMs) {
 RV3032::Status ownerWrite(uint8_t address, const uint8_t* data, size_t length,
                           uint32_t timeoutMs, void* user) {
   auto* owner = static_cast<TransportOwner*>(user);
-  ++owner->writes;
   if (data != nullptr && length >= 2U &&
       data[0] == RV3032::cmd::REG_EE_COMMAND &&
       data[1] == RV3032::cmd::EEPROM_CMD_WRITE_ONE) {
@@ -66,7 +62,6 @@ RV3032::Status ownerWriteRead(uint8_t address, const uint8_t* tx,
                               size_t txLength, uint8_t* rx, size_t rxLength,
                               uint32_t timeoutMs, void* user) {
   auto* owner = static_cast<TransportOwner*>(user);
-  ++owner->reads;
   return transport::wireWriteRead(address, tx, txLength, rx, rxLength,
                                   timeoutMs, owner->wire);
 }

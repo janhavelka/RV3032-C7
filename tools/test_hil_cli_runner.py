@@ -39,9 +39,6 @@ class Port:
         self.writes.append(data)
         return len(data)
 
-    def flush(self):
-        pass
-
 
 class RunnerTest(unittest.TestCase):
     def test_complete_memory_payload_and_known_pattern(self):

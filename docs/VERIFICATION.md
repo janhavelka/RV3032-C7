@@ -49,17 +49,17 @@ Component Manager uses `/**/*` to include the files in its exclusion.
 The archive must contain the root component, shared engine, complete native
 example, headers and maintained guides. Vendor PDFs, prompts, tests,
 generated documentation, IDF build output and locks are excluded.
-After each PlatformIO build, check
-`git status --porcelain --ignored` for a changed manifest or its generated
-`.orig` backup. If pioarduino rewrites the manifest, stop and restore the
-committed file with `git restore -- idf_component.yml`. Remove the generated
-backup before packing. A missing Arduino framework manifest can trigger this
-fallback because the project uses `src_dir = .`.
+Compare `git status --porcelain --ignored` before and after each PlatformIO
+build. A missing Arduino framework manifest can cause pioarduino to rewrite
+`idf_component.yml` and create an `.orig` file because `src_dir = .`.
+Restore the exact pre-build contents and remove only backups created by
+this run. Preserve any pre-existing local changes.
 
-Remove any generated `dependencies.lock` and `managed_components/` from
-`examples/esp_idf/basic/` before packing. Start with fresh package and
-consumer directories. From the repository root, validate the flat archive,
-unpack it under the name `RV3032`, and build its own example on both targets.
+Use fresh package and consumer directories. Keep generated
+`dependencies.lock` and `managed_components/` out of the example source
+when packing. If they predate this run, preserve them and use a clean
+source copy. From the repository root, validate the flat archive, unpack
+it under the name `RV3032` and build its example on both targets.
 
 ```powershell
 $packageDir = 'C:\esp\build\rv3032-pkg'
@@ -150,12 +150,26 @@ EVI changes require EIE=0 and ESYN clear before starting. A quiet input
 does not disarm ESYN. These steps require terminal success, including after
 the CLI accepts the command.
 
-The two-cycle harness accepts `stage` and `status`, not the bring-up CLI
-command set. It stores its phase record and original configuration in user
-RAM bytes 8..15. After `stage`, it resumes verification/restoration on boot
-when the saved phase and BSF indicate a power-cycle return; interrupted staging
-also enters restoration on boot. Preserve that record through both cycles and
-include those automatic mutations in the test scope.
+The CLI runner's destructive setup checks the literal diagnostic
+`Trickle charger bits: 0x0 (off)`. Use a fixture with persistent TCR=00
+for that transcript. TCM=00 disables charging, but the diagnostic includes
+both TCR and TCM, and primary-cell ensure preserves TCR.
+
+Before booting the two-cycle harness, check the fixture's user RAM record
+(bytes 8..15), disable CLKIE and clear CLKF. The harness accepts `stage`
+and `status`. Byte 14 selects the phase. Preserve the entire record through
+both cycles and include automatic boot-time writes in the authorized scope.
+
+| Phase | Boot behavior |
+|---|---|
+| `0xA0` | Recover interrupted staging even with BSF clear. |
+| `0xA1` or `0xA2` | With BSF set, verify the first or second power-cycle return. |
+| `0xA3` or `0xAF` | Completed or aborted. The harness rejects another `stage`. |
+
+On each power-cycle return, the harness runs primary-cell ensure before
+comparing C0. A WRITE_ONE during that ensure fails the test after dispatch.
+On the first return, the harness then intentionally writes the saved
+configuration back to EEPROM. The second return verifies restoration.
 
 `stage` invokes primary-cell ensure before saving its original C0..C5. It can
 therefore persist C0, and its restoration baseline is the durable configuration
@@ -171,8 +185,10 @@ firmware's boot-time mutations are part of that scope. For the CLI runner,
 `--authorization-power-conditions`,
 `--authorization-c0-write CONFIRM-POSSIBLE-C0-WRITE`, and
 `--authorization-vdd-off-backfeed-scope`. Missing or mismatched fields are
-rejected before the serial port opens. Use `--help` for optional stress/soak
-and output arguments.
+rejected before the serial port opens. Authorize the mutations of
+`--intensive-soak` separately. With a positive soak duration it can change
+RAM, alarms, the timer, CLKOUT, EVI and flags even without
+`--destructive-setup`. See `--help` for stress, soak and output options.
 
 ## Interpreting CLI runner results
 

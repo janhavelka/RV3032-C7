@@ -550,7 +550,7 @@ class HilSession:
 
     def capture_boot(self, settle_s: float, timeout_s: float) -> tuple[str, float]:
         assert self.serial is not None
-        self._record("", "")
+        self._record("")
         start = time.monotonic()
         if settle_s > 0:
             time.sleep(settle_s)
@@ -564,7 +564,7 @@ class HilSession:
         if not self.framing_ok:
             raise RuntimeError("serial framing lost; refusing further commands")
         self.framing_ok = False
-        self._record(step.command, "")
+        self._record(step.command)
         idle = step.idle_timeout_s if step.idle_timeout_s is not None else self.default_idle_timeout_s
         start = time.monotonic()
         try:
@@ -611,13 +611,13 @@ class HilSession:
             notes=notes,
         )
 
-    def _record(self, command: str, text: str) -> None:
+    def _record(self, command: str) -> None:
         stamp = _dt.datetime.now().isoformat(timespec="seconds")
         if command:
             header = f"\n===== {stamp} COMMAND: {command} =====\n"
         else:
             header = f"\n===== {stamp} BOOT/IDLE CAPTURE =====\n"
-        self._capture_chunk((header + text).encode("utf-8"))
+        self._capture_chunk(header.encode("utf-8"))
 
     def _capture_chunk(self, chunk: bytes) -> None:
         if self.transcript_file is not None:
@@ -820,16 +820,11 @@ def run_soak(
 
 
 def write_artifacts(
-    transcript_path: Path | None,
     markdown_path: Path | None,
     json_path: Path | None,
-    transcript: str,
     results: list[Result],
     soak_stats: SoakStats | None,
 ) -> None:
-    if transcript_path:
-        transcript_path.parent.mkdir(parents=True, exist_ok=True)
-        transcript_path.write_text(transcript, encoding="utf-8")
     if markdown_path:
         markdown_path.parent.mkdir(parents=True, exist_ok=True)
         body = ["# RV3032-C7 HIL Runner Results", "", markdown_table(results)]
@@ -970,10 +965,9 @@ def run_hardware(args: argparse.Namespace) -> int:
         # The transcript was flushed on receipt, including partial responses.
         # Never rewrite/truncate it while generating condensed final results.
         write_artifacts(
-            None,
             Path(args.markdown_out) if args.markdown_out else None,
             Path(args.json_out) if args.json_out else None,
-            "", results, soak_stats,
+            results, soak_stats,
         )
 
     summary = summarize(results)
