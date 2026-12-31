@@ -4247,6 +4247,355 @@ void test_primary_cell_acked_ignore_and_low_vdd_fail_safely() {
   }
 }
 
+// RV3032-P-002. Under Application Manual Rev. 1.3 sections 3.20.1 and 4.6.2,
+// an eligible refresh would restore nonzero BSM and TCM from either stored C0.
+void assertPrimaryHold(const FakeRv3032& fake) {
+  TEST_ASSERT_EQUAL_HEX8(0x00, fake.activeConfig[0] & 0x33);
+  TEST_ASSERT_EQUAL_HEX8(0x04, fake.direct[0x10] & 0x04);
+}
+
+void beginWithPrimaryHold(RV3032::RV3032& rtc, FakeRv3032& fake,
+                          bool writes = false, uint8_t stored = 0x21,
+                          uint32_t ignoredWrite = 0) {
+  fake.persistent[0] = stored;
+  fake.activeConfig[0] = 0x00;
+  fake.ignoreWriteOrdinal = ignoredWrite;
+  fake.lowVdd = ignoredWrite == 0;
+  TEST_ASSERT_TRUE(rtc.begin(fake.config(writes)).ok());
+  RV3032::PrimaryCellConfigurationReport report{};
+  const auto status = rtc.ensurePrimaryCellConfiguration(report);
+  TEST_ASSERT_TRUE(status.is(fake.lowVdd ? RV3032::Err::EEPROM_WRITE_FAILED
+                                        : RV3032::Err::EEPROM_VERIFY_FAILED));
+  TEST_ASSERT_TRUE(report.writeCommandAttempted);
+  TEST_ASSERT_FALSE(report.persistentTargetVerified);
+  TEST_ASSERT_TRUE(report.cleanupVerified);
+  TEST_ASSERT_TRUE(report.autoRefreshHeldDisabledForSafety);
+  TEST_ASSERT_FALSE(rtc.getSettings().persistentAccessStateUnproven);
+  TEST_ASSERT_EQUAL_HEX8(stored, fake.persistent[0]);
+  assertPrimaryHold(fake);
+  fake.lowVdd = false;
+  fake.ignoreWriteOrdinal = 0;
+}
+
+void checkHoldRefusal(RV3032::RV3032& rtc, FakeRv3032& fake,
+                      RV3032::Status admission, uint32_t before,
+                      uint32_t stallAfter = 0) {
+  const bool unproven = rtc.getSettings().persistentAccessStateUnproven;
+  // Drive any mistakenly admitted work through cleanup before the refresh.
+  if (admission.inProgress()) {
+    if (stallAfter != 0 && advancePersistentJobUntil(
+            rtc, fake, PersistentAdvanceTarget::CALLBACK_COUNT,
+            before + stallAfter)) {
+      fake.nowMs += 4001U;
+    }
+    if (rtc.isOrdinaryJobBusy()) (void)pollJobToCompletion(rtc, fake);
+    if (rtc.isEepromPollable()) (void)pollEepromToCompletion(rtc, fake);
+  }
+  fake.dailyRefresh();
+  assertPrimaryHold(fake);
+  TEST_ASSERT_TRUE(admission.is(RV3032::Err::EEPROM_CLEANUP_FAILED));
+  TEST_ASSERT_EQUAL_STRING(unproven ? "Persistent access state requires recovery"
+                                    : "Primary-cell safety hold blocks EEPROM access",
+                           admission.msg);
+  TEST_ASSERT_EQUAL_UINT32(before, fake.callbackCount);
+  TEST_ASSERT_FALSE(rtc.isJobBusy());
+  TEST_ASSERT_FALSE(rtc.isEepromBusy());
+  TEST_ASSERT_EQUAL_UINT8(0, rtc.eepromQueueDepth());
+}
+
+void checkHeldUserRead(RV3032::RV3032& rtc, FakeRv3032& fake,
+                       uint32_t stallAfter = 0) {
+  const uint32_t before = fake.callbackCount;
+  const auto admission = rtc.startReadUserEepromJob(0, 1, fake.nowMs);
+  checkHoldRefusal(rtc, fake, admission, before, stallAfter);
+}
+
+uint32_t successfulUserReadCallbacks(RV3032::RV3032& rtc, FakeRv3032& fake) {
+  const uint32_t before = fake.callbackCount;
+  TEST_ASSERT_TRUE(rtc.startReadUserEepromJob(0, 1, fake.nowMs).inProgress());
+  TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
+  TEST_ASSERT_EQUAL_HEX8(0x00, fake.direct[0x10] & 0x04);
+  TEST_ASSERT_GREATER_THAN_UINT32(before, fake.callbackCount);
+  return fake.callbackCount - before;
+}
+
+void test_primary_hold_blocks_persistent_reads_writes_and_setters() {
+  FakeRv3032 probe;
+  probe.persistent[0] = 0x21;
+  probe.activeConfig[0] = 0x00;
+  RV3032::RV3032 probeRtc;
+  TEST_ASSERT_TRUE(probeRtc.begin(probe.config()).ok());
+  RV3032::PrimaryCellConfigurationReport report{};
+  TEST_ASSERT_TRUE(probeRtc.ensurePrimaryCellConfiguration(report).ok());
+  const uint32_t writeOne = findEepromCommandOrdinal(probe, 0x21);
+  TEST_ASSERT_NOT_EQUAL(0, writeOne);
+
+  for (uint8_t stored : {0x21, 0x12}) {
+    for (uint32_t ignored : {writeOne, 0U}) {
+      auto check = [&](bool writes, auto start) {
+        FakeRv3032 fake;
+        RV3032::RV3032 rtc;
+        beginWithPrimaryHold(rtc, fake, writes, stored, ignored);
+        const uint32_t before = fake.callbackCount;
+        const auto admission = start(rtc, fake.nowMs);
+        checkHoldRefusal(rtc, fake, admission, before);
+        const uint8_t expected[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, fake.activeConfig, 6);
+        TEST_ASSERT_EQUAL_HEX8(0x04, fake.direct[0x10]);
+        TEST_ASSERT_EQUAL_HEX8(stored, fake.persistent[0]);
+      };
+      check(false, [](auto& rtc, auto now) {
+        return rtc.startReadUserEepromJob(0, 1, now);
+      });
+      check(false, [](auto& rtc, auto now) {
+        return rtc.startReadConfigurationEepromJob(
+            RV3032::ConfigurationEepromRegister::PMU, now);
+      });
+      check(true, [](auto& rtc, auto now) {
+        const uint8_t data = 0x5A;
+        return rtc.startWriteUserEepromJob(0, &data, 1, now);
+      });
+      check(true, [](auto& rtc, auto) { return rtc.setOffsetPpm(1.0f); });
+      check(true, [](auto& rtc, auto) {
+        return rtc.setPowerOnResetInterruptEnabled(true);
+      });
+      check(true, [](auto& rtc, auto) { return rtc.setClkoutEnabled(false); });
+      check(true, [](auto& rtc, auto) {
+        return rtc.setClkoutFrequency(RV3032::ClkoutFrequency::Hz1);
+      });
+      check(true, [](auto& rtc, auto) {
+        RV3032::ClkoutConfig config{};
+        config.enabled = false;
+        return rtc.setClkoutConfig(config);
+      });
+      check(true, [](auto& rtc, auto) {
+        return rtc.setTemperatureReference(0x1234);
+      });
+      check(true, [](auto& rtc, auto now) {
+        return rtc.startSetBackupSwitchModeJob(RV3032::BackupSwitchMode::Level, now);
+      });
+      check(true, [](auto& rtc, auto) {
+        return rtc.setTrickleChargeMode(RV3032::TrickleChargeMode::V1_75);
+      });
+      check(true, [](auto& rtc, auto) {
+        return rtc.setTrickleChargeResistance(RV3032::TrickleChargeResistance::KOHM_2);
+      });
+    }
+  }
+}
+
+void test_primary_hold_allows_active_only_setters() {
+  FakeRv3032 fake;
+  RV3032::RV3032 rtc;
+  beginWithPrimaryHold(rtc, fake);
+  const size_t controlWrites = countWritesTo(fake, 0x10);
+  TEST_ASSERT_TRUE(rtc.setOffsetPpm(0.238418579f).inProgress());
+  TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
+  TEST_ASSERT_TRUE(rtc.setClkoutEnabled(false).inProgress());
+  TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
+  TEST_ASSERT_TRUE(rtc.setTrickleChargeResistance(
+      RV3032::TrickleChargeResistance::KOHM_2).inProgress());
+  TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
+  TEST_ASSERT_EQUAL_UINT32(controlWrites, countWritesTo(fake, 0x10));
+  TEST_ASSERT_EQUAL_HEX8(0x44, fake.activeConfig[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x01, fake.activeConfig[1]);
+  checkHeldUserRead(rtc, fake);
+  TEST_ASSERT_EQUAL_HEX8(0x44, fake.activeConfig[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x01, fake.activeConfig[1]);
+  TEST_ASSERT_EQUAL_HEX8(0x21, fake.persistent[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x00, fake.persistent[1]);
+}
+
+enum class HoldFault { BEFORE_COMMIT, AFTER_COMMIT, LATE, IGNORE_WRITE };
+
+void armHoldFault(FakeRv3032& fake, HoldFault fault, uint32_t ordinal) {
+  if (fault == HoldFault::LATE) {
+    fake.lateCallbackOrdinal = ordinal;
+    fake.lateCallbackExtraMs = 4001U;
+  } else if (fault == HoldFault::IGNORE_WRITE) {
+    fake.ignoreWriteOrdinal = ordinal;
+  } else {
+    fake.failOrdinal = ordinal;
+    fake.failWriteAfterCommit = fault == HoldFault::AFTER_COMMIT;
+    fake.failCommandAfterCommit = fault == HoldFault::AFTER_COMMIT;
+  }
+}
+
+void test_primary_hold_excludes_read_faults_and_poll_timeouts() {
+  // The same chip state without this object's hold is ordinary leaked EERD.
+  FakeRv3032 probe;
+  probe.persistent[0] = 0x21;
+  probe.activeConfig[0] = 0x00;
+  probe.direct[0x10] = 0x04;
+  RV3032::RV3032 probeRtc;
+  TEST_ASSERT_TRUE(probeRtc.begin(probe.config()).ok());
+  const uint32_t callbacks = successfulUserReadCallbacks(probeRtc, probe);
+  probe.dailyRefresh();
+  TEST_ASSERT_EQUAL_HEX8(0x21, probe.activeConfig[0]);
+
+  for (uint32_t k = 1; k <= callbacks; ++k) {
+    for (auto fault : {HoldFault::BEFORE_COMMIT, HoldFault::AFTER_COMMIT,
+                       HoldFault::IGNORE_WRITE, HoldFault::LATE}) {
+      FakeRv3032 fake;
+      RV3032::RV3032 rtc;
+      beginWithPrimaryHold(rtc, fake);
+      armHoldFault(fake, fault, fake.callbackCount + k);
+      checkHeldUserRead(rtc, fake);
+    }
+    FakeRv3032 fake;
+    RV3032::RV3032 rtc;
+    beginWithPrimaryHold(rtc, fake);
+    checkHeldUserRead(rtc, fake, k);
+  }
+}
+
+void test_primary_hold_follows_ensure_faults_and_cleanup_proof() {
+  FakeRv3032 probe;
+  RV3032::RV3032 probeRtc;
+  beginWithPrimaryHold(probeRtc, probe);
+  uint32_t verifiedHolds = 0;
+  uint32_t admitted = 0;
+  for (auto fault : {HoldFault::BEFORE_COMMIT, HoldFault::AFTER_COMMIT,
+                     HoldFault::LATE}) {
+    for (uint32_t k = 1; k <= probe.callbackCount; ++k) {
+      FakeRv3032 fake;
+      fake.persistent[0] = 0x21;
+      fake.activeConfig[0] = 0x00;
+      fake.lowVdd = true;
+      armHoldFault(fake, fault, k);
+      RV3032::RV3032 rtc;
+      TEST_ASSERT_TRUE(rtc.begin(fake.config()).ok());
+      RV3032::PrimaryCellConfigurationReport report{};
+      TEST_ASSERT_FALSE(rtc.ensurePrimaryCellConfiguration(report).ok());
+      TEST_ASSERT_GREATER_OR_EQUAL_UINT32(k, fake.callbackCount);
+      TEST_ASSERT_EQUAL(!report.cleanupVerified,
+                        rtc.getSettings().persistentAccessStateUnproven);
+      if ((fake.direct[0x10] & 0x04) != 0) {
+        assertPrimaryHold(fake);
+        checkHeldUserRead(rtc, fake);
+        if (report.cleanupVerified) {
+          TEST_ASSERT_TRUE(report.autoRefreshHeldDisabledForSafety);
+          ++verifiedHolds;
+        }
+      } else if (report.cleanupVerified) {
+        TEST_ASSERT_FALSE(report.autoRefreshHeldDisabledForSafety);
+        successfulUserReadCallbacks(rtc, fake);
+        ++admitted;
+      }
+    }
+  }
+  TEST_ASSERT_GREATER_THAN_UINT32(0, verifiedHolds);
+  TEST_ASSERT_GREATER_THAN_UINT32(0, admitted);
+}
+
+void test_primary_hold_survives_rebind_and_failed_second_ensure() {
+  FakeRv3032 probe;
+  RV3032::RV3032 probeRtc;
+  beginWithPrimaryHold(probeRtc, probe);
+  probeRtc.end();
+  TEST_ASSERT_TRUE(probeRtc.begin(probe.config()).ok());
+  probe.lowVdd = true;
+  const uint32_t before = probe.callbackCount;
+  RV3032::PrimaryCellConfigurationReport report{};
+  TEST_ASSERT_TRUE(probeRtc.ensurePrimaryCellConfiguration(report).is(
+      RV3032::Err::EEPROM_WRITE_FAILED));
+  const uint32_t callbacks = probe.callbackCount - before;
+  TEST_ASSERT_GREATER_THAN_UINT32(0, callbacks);
+
+  for (uint32_t k = 1; k <= callbacks; ++k) {
+    FakeRv3032 fake;
+    RV3032::RV3032 rtc;
+    beginWithPrimaryHold(rtc, fake);
+    rtc.end();
+    TEST_ASSERT_TRUE(rtc.begin(fake.config()).ok());
+    checkHeldUserRead(rtc, fake);
+    fake.lowVdd = true;
+    fake.failOrdinal = fake.callbackCount + k;
+    TEST_ASSERT_FALSE(rtc.ensurePrimaryCellConfiguration(report).ok());
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(fake.failOrdinal, fake.callbackCount);
+    TEST_ASSERT_EQUAL(!report.cleanupVerified,
+                      rtc.getSettings().persistentAccessStateUnproven);
+    checkHeldUserRead(rtc, fake);
+  }
+}
+
+void test_primary_hold_released_on_ensure_proof_even_if_settle_times_out() {
+  FakeRv3032 probe;
+  RV3032::RV3032 probeRtc;
+  TEST_ASSERT_TRUE(probeRtc.begin(probe.config(true)).ok());
+  const uint32_t callbacks = successfulUserReadCallbacks(probeRtc, probe);
+  uint32_t settleWait = 0;
+  for (bool late : {false, true}) {
+    FakeRv3032 fake;
+    RV3032::RV3032 rtc;
+    beginWithPrimaryHold(rtc, fake, true);
+    rtc.end();
+    TEST_ASSERT_TRUE(rtc.begin(fake.config(true)).ok());
+    checkHeldUserRead(rtc, fake);
+    // A failed first read leaves the previous hold intact.
+    fake.failOrdinal = fake.callbackCount + 1U;
+    RV3032::PrimaryCellConfigurationReport report{};
+    TEST_ASSERT_TRUE(rtc.ensurePrimaryCellConfiguration(report).is(RV3032::Err::I2C_BUS));
+    checkHeldUserRead(rtc, fake);
+    rtc.end();
+    TEST_ASSERT_TRUE(rtc.begin(fake.config(true)).ok());
+    if (late) {
+      fake.lateWaitOrdinal = settleWait;
+      fake.lateWaitExtraMs = 1000;
+    }
+    const auto status = rtc.ensurePrimaryCellConfiguration(report);
+    if (late) {
+      TEST_ASSERT_TRUE(status.is(RV3032::Err::TIMEOUT));
+      TEST_ASSERT_TRUE(report.failureStage == RV3032::PrimaryCellFailureStage::SETTLE);
+    } else {
+      TEST_ASSERT_TRUE(status.ok());
+      settleWait = fake.waitCount;
+    }
+    TEST_ASSERT_TRUE(report.persistentTargetVerified);
+    TEST_ASSERT_TRUE(report.cleanupVerified);
+    TEST_ASSERT_FALSE(report.autoRefreshHeldDisabledForSafety);
+    TEST_ASSERT_EQUAL_HEX8(0x20, fake.persistent[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x20, fake.activeConfig[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x00, fake.direct[0x10]);
+    TEST_ASSERT_EQUAL_UINT32(callbacks, successfulUserReadCallbacks(rtc, fake));
+    TEST_ASSERT_TRUE(rtc.setOffsetPpm(0.238418579f).inProgress());
+    TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
+    TEST_ASSERT_EQUAL_UINT8(1, rtc.eepromQueueDepth());
+    TEST_ASSERT_TRUE(pollEepromToCompletion(rtc, fake).ok());
+    TEST_ASSERT_EQUAL_HEX8(0x01, fake.persistent[1]);
+    fake.dailyRefresh();
+    TEST_ASSERT_EQUAL_HEX8(0x20, fake.activeConfig[0]);
+  }
+}
+
+void test_primary_hold_requires_proof_from_explicit_recovery() {
+  FakeRv3032 fake;
+  RV3032::RV3032 rtc;
+  beginWithPrimaryHold(rtc, fake);
+  TEST_ASSERT_TRUE(rtc.probe().ok());
+  TEST_ASSERT_TRUE(rtc.recover().ok());
+  TEST_ASSERT_TRUE(rtc.tick(fake.nowMs).ok());
+  const size_t before = fake.logCount;
+  fake.failOrdinal = fake.callbackCount + 2U;  // EEbusy, then Control 1.
+  TEST_ASSERT_TRUE(rtc.startPersistentAccessStateRecoveryJob(
+      0x00, fake.nowMs).inProgress());
+  TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).is(RV3032::Err::I2C_BUS));
+  TEST_ASSERT_EQUAL_UINT32(before + 2, fake.logCount);
+  TEST_ASSERT_FALSE(fake.log[before].write);
+  TEST_ASSERT_FALSE(fake.log[before + 1].write);
+  TEST_ASSERT_EQUAL_HEX8(0x10, fake.log[before + 1].reg);
+  TEST_ASSERT_FALSE(rtc.getSettings().persistentAccessStateUnproven);
+  checkHeldUserRead(rtc, fake);
+  TEST_ASSERT_TRUE(rtc.startPersistentAccessStateRecoveryJob(
+      0x00, fake.nowMs).inProgress());
+  TEST_ASSERT_TRUE(pollJobToCompletion(rtc, fake).ok());
+  TEST_ASSERT_EQUAL_HEX8(0x00, fake.direct[0x10]);
+  TEST_ASSERT_EQUAL_HEX8(0x00, fake.activeConfig[0]);
+  successfulUserReadCallbacks(rtc, fake);
+  fake.dailyRefresh();
+  TEST_ASSERT_EQUAL_HEX8(0x21, fake.activeConfig[0]);
+}
+
 void test_primary_cell_reconciles_committed_read_one_errors() {
   FakeRv3032 probe;
   probe.persistent[0] = 0;
@@ -11007,6 +11356,39 @@ void test_cli_command_transcripts_and_callback_counts() {
   }
 }
 
+void test_cli_eeprom_preserves_primary_hold() {
+  FakeRv3032 fake;
+  fake.activeConfig[0] = 0x00;
+  fake.persistent[0] = 0x21;
+  fake.lowVdd = true;
+  RV3032::RV3032 rtc;
+  TEST_ASSERT_TRUE(rtc.begin(fake.config()).ok());
+  rv3032cli::Hooks hooks{};
+  hooks.user = &fake;
+  hooks.write = makeHooks(Wire).write;
+  hooks.nowMs = FakeRv3032::nowCallback;
+  hooks.sleepMs = [](void* user, uint32_t ms) { FakeRv3032::waitCallback(ms, user); };
+  rv3032cli::Engine cli(rtc, hooks);
+  Serial.resetOutput();
+  cli.dispatch("primary-cell ensure CONFIRM-PRIMARY-CELL");
+  TEST_ASSERT_TRUE(Serial.output().find(
+      "Primary-cell ensure: FAILED status=EEPROM_WRITE_FAILED") != std::string::npos);
+  TEST_ASSERT_TRUE(Serial.output().find("auto_refresh_held=yes") != std::string::npos);
+  assertPrimaryHold(fake);
+  fake.lowVdd = false;
+  const size_t commands = countWritesTo(fake, 0x3F);
+  const uint32_t before = fake.callbackCount;
+  Serial.resetOutput();
+  cli.dispatch("eeprom");
+  fake.dailyRefresh();
+  assertPrimaryHold(fake);
+  TEST_ASSERT_TRUE(Serial.output().find(
+      "User EEPROM read failed at offset 0: Primary-cell safety hold blocks EEPROM access")
+      != std::string::npos);
+  TEST_ASSERT_EQUAL_UINT32(commands, countWritesTo(fake, 0x3F));
+  TEST_ASSERT_EQUAL_UINT32(6, fake.callbackCount - before);  // Active C0..C5 only.
+}
+
 void test_cli_armed_evi_change_returns_terminal_busy_and_prompt() {
   FakeRv3032 fake;
   fake.direct[RV3032::cmd::REG_EVI_CONTROL] = 0x01;
@@ -12045,6 +12427,13 @@ int main(int, char**) {
   RUN_TEST(test_primary_cell_busy_phases_terminate_within_fixed_bounds);
   RUN_TEST(test_primary_cell_fault_ordinals_never_retry_write_one);
   RUN_TEST(test_primary_cell_acked_ignore_and_low_vdd_fail_safely);
+  RUN_TEST(test_primary_hold_blocks_persistent_reads_writes_and_setters);
+  RUN_TEST(test_primary_hold_allows_active_only_setters);
+  RUN_TEST(test_primary_hold_excludes_read_faults_and_poll_timeouts);
+  RUN_TEST(test_primary_hold_follows_ensure_faults_and_cleanup_proof);
+  RUN_TEST(test_primary_hold_survives_rebind_and_failed_second_ensure);
+  RUN_TEST(test_primary_hold_released_on_ensure_proof_even_if_settle_times_out);
+  RUN_TEST(test_primary_hold_requires_proof_from_explicit_recovery);
   RUN_TEST(test_primary_cell_reconciles_committed_read_one_errors);
   RUN_TEST(test_primary_cell_committed_noncommand_errors_never_false_succeed);
   RUN_TEST(test_primary_cell_cleanup_busy_and_settle_expiry_are_terminal);
@@ -12106,6 +12495,7 @@ int main(int, char**) {
   RUN_TEST(test_phase2_generic_batch_evidence_precedence_and_reset);
   RUN_TEST(test_phase4_late_cleanup_write_requires_semantic_cleanup_failure);
   RUN_TEST(test_cli_command_transcripts_and_callback_counts);
+  RUN_TEST(test_cli_eeprom_preserves_primary_hold);
   RUN_TEST(test_cli_armed_evi_change_returns_terminal_busy_and_prompt);
   RUN_TEST(test_phase3_cli_invalid_mutating_commands_are_zero_io);
   RUN_TEST(test_phase3_cli_ram_and_timestamp_terminal_output);

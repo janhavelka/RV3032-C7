@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- After a failed primary-cell ensure, an ordinary EEPROM access (also the CLI
+  command `eeprom`) cleared EERD and released the safety hold. The next
+  automatic refresh could then load the stored C0 and enable charging of a
+  primary cell. The same driver object now refuses ordinary EEPROM access with
+  `EEPROM_CLEANUP_FAILED`, also across `end()`/`begin()`, until a later ensure
+  or the explicit recovery job proves the required state. Active-only setters
+  remain available.
 - Edge, debounce and CLKOUT stop-delay updates can no longer re-arm a
   consumed ESYN one-shot. After interrupt guards pass, an armed ESYN ends
   a change with `BUSY` or a match with `OK`, both without writing. Configure

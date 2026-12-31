@@ -1922,6 +1922,7 @@ Status RV3032::pollJob(uint32_t now_ms, uint8_t maxInstructions, uint8_t& instru
         _job.configurationReport.finalState =
             ConfigurationFinalState::REQUESTED_VERIFIED;
         _persistentAccessStateUnproven = false;
+        _primaryCellSafetyHold = false;
         if (_job.backupActivationRequired) {
           _job.state = JobState::RECOVERY_WAIT_ACTIVATION;
           return configurationInProgress;
@@ -2040,6 +2041,18 @@ bool RV3032::workIdle() const {
   return !isJobBusy() && !isEepromBusy();
 }
 
+Status RV3032::checkPersistentAccess() const {
+  if (_persistentAccessStateUnproven) {
+    return Status::Error(Err::EEPROM_CLEANUP_FAILED,
+                         "Persistent access state requires recovery");
+  }
+  if (_primaryCellSafetyHold) {
+    return Status::Error(Err::EEPROM_CLEANUP_FAILED,
+                         "Primary-cell safety hold blocks EEPROM access");
+  }
+  return Status::Ok();
+}
+
 void RV3032::exposePersistentEvidence(PersistentOp& op) {
   op.readResult.operationStatus = op.operationStatus;
   op.readResult.cleanupStatus = op.cleanupStatus;
@@ -2077,9 +2090,9 @@ Status RV3032::updateRegisterSingle(
   const bool persist =
       _config.enableEepromWrites && reg >= cmd::REG_ACTIVE_PMU &&
       reg <= cmd::REG_ACTIVE_TREFERENCE1;
-  if (persist && _persistentAccessStateUnproven) {
-    return Status::Error(Err::EEPROM_CLEANUP_FAILED,
-                         "Persistent access state requires recovery");
+  if (persist) {
+    const Status access = checkPersistentAccess();
+    if (!access.ok()) return access;
   }
   if (isJobBusy() || (!persist && _eeprom.queueCount > 0)) {
     return Status::Error(Err::BUSY, "Driver work already in progress");
@@ -2164,9 +2177,9 @@ Status RV3032::updateRegisterBlock(uint8_t reg, uint8_t length,
       _config.enableEepromWrites && reg >= cmd::REG_ACTIVE_PMU &&
       static_cast<uint16_t>(reg) + length - 1U <=
           cmd::REG_ACTIVE_TREFERENCE1;
-  if (persist && _persistentAccessStateUnproven) {
-    return Status::Error(Err::EEPROM_CLEANUP_FAILED,
-                         "Persistent access state requires recovery");
+  if (persist) {
+    const Status access = checkPersistentAccess();
+    if (!access.ok()) return access;
   }
   if (isJobBusy() || (!persist && _eeprom.queueCount > 0)) {
     return Status::Error(Err::BUSY, "Driver work already in progress");
@@ -2290,10 +2303,8 @@ Status RV3032::startPersistentReadJob(uint8_t address, uint8_t length,
   if (!workIdle()) {
     return Status::Error(Err::BUSY, "Driver work already in progress");
   }
-  if (_persistentAccessStateUnproven) {
-    return Status::Error(Err::EEPROM_CLEANUP_FAILED,
-                         "Persistent access state requires recovery");
-  }
+  const Status access = checkPersistentAccess();
+  if (!access.ok()) return access;
   const uint32_t cleanupReserveMs =
       persistentCleanupReserveMs(_config.i2cTimeoutMs);
   const uint32_t minimumTimeoutMs =
@@ -2353,10 +2364,8 @@ Status RV3032::startWriteUserEepromJob(uint8_t offset, const uint8_t* data,
   if (!_config.enableEepromWrites) {
     return Status::Error(Err::INVALID_CONFIG, "Generic EEPROM writes are disabled");
   }
-  if (_persistentAccessStateUnproven) {
-    return Status::Error(Err::EEPROM_CLEANUP_FAILED,
-                         "Persistent access state requires recovery");
-  }
+  const Status access = checkPersistentAccess();
+  if (!access.ok()) return access;
   const uint32_t cleanupReserveMs = persistentPostWriteReserveMs(
       _config.i2cTimeoutMs, _config.eepromTimeoutMs);
   const uint32_t minimumTimeoutMs =
@@ -3142,9 +3151,9 @@ Status RV3032::startSetBackupSwitchModeJobWithChargePolicy(
                          static_cast<int32_t>(minimumMs));
   }
   const bool persist = _config.enableEepromWrites;
-  if (persist && _persistentAccessStateUnproven) {
-    return Status::Error(Err::EEPROM_CLEANUP_FAILED,
-                         "Persistent access state requires recovery");
+  if (persist) {
+    const Status access = checkPersistentAccess();
+    if (!access.ok()) return access;
   }
   if (isJobBusy() || (!persist && _eeprom.queueCount > 0)) {
     return Status::Error(Err::BUSY, "Driver work already in progress");
@@ -3539,6 +3548,12 @@ Status RV3032::ensurePrimaryCellConfiguration(
   if (!local.cleanupVerified) {
     _persistentAccessStateUnproven = true;
   }
+  // An early failure can leave a previous lifecycle's hold in place.
+  if (local.autoRefreshHeldDisabledForSafety) {
+    _primaryCellSafetyHold = true;
+  } else if (local.persistentTargetVerified && local.cleanupVerified) {
+    _primaryCellSafetyHold = false;
+  }
 
   if (operation.ok() && cleanup.ok()) {
     local.outcome = local.writeCommandAttempted
@@ -3597,9 +3612,9 @@ Status RV3032::setClkoutFrequency(ClkoutFrequency freq) {
   }
 
   const bool persist = _config.enableEepromWrites;
-  if (persist && _persistentAccessStateUnproven) {
-    return Status::Error(Err::EEPROM_CLEANUP_FAILED,
-                         "Persistent access state requires recovery");
+  if (persist) {
+    const Status access = checkPersistentAccess();
+    if (!access.ok()) return access;
   }
   if (isJobBusy() || (!persist && _eeprom.queueCount > 0)) {
     return Status::Error(Err::BUSY, "Driver work already in progress");
@@ -3652,9 +3667,9 @@ Status RV3032::setClkoutConfig(const ClkoutConfig& config) {
     return Status::Error(Err::INVALID_PARAM, "CLKOUT frequency out of range");
   }
   const bool persist = _config.enableEepromWrites;
-  if (persist && _persistentAccessStateUnproven) {
-    return Status::Error(Err::EEPROM_CLEANUP_FAILED,
-                         "Persistent access state requires recovery");
+  if (persist) {
+    const Status access = checkPersistentAccess();
+    if (!access.ok()) return access;
   }
   if (isJobBusy() || (!persist && _eeprom.queueCount > 0)) {
     return Status::Error(Err::BUSY, "Driver work already in progress");

@@ -301,6 +301,10 @@ with generic writes disabled; `begin()` always validates its EEPROM timeout.
 An EEbusy read failure or timeout is retained as the recovery operation error
 while bounded direct C0/EERD restoration still proceeds.
 
+A verified [primary-cell safety hold](#primary-cell-configuration) also blocks
+ordinary EEPROM access with `EEPROM_CLEANUP_FAILED`. The hold alone allows a
+later ensure without recovery. If cleanup is unproven, recovery still comes first.
+
 The generic queue status/count/depth surfaces do not describe explicit typed
 persistent jobs. Those jobs use `isOrdinaryJobBusy()`, `pollJob()`, and their
 typed result getters. Legacy `isJobBusy()` remains a combined active-work
@@ -454,9 +458,25 @@ This preserves NCLKE and TCR, clears reserved bit 7 and TCM, and selects level
 switching. Correct state causes zero write-one commands. Incorrect state causes
 at most one C0 write-one, followed by busy/EEF checks and a second direct
 persistent read. Trusted cleanup restores active target state, clears EERD, and
-honors the 10 ms level-switch settle. Untrusted communicable failure holds
-verified BSM00/TCM00 and EERD=1 where possible; that volatile hold is not
-deployment-ready and does not survive POR.
+honors the 10 ms level-switch settle.
+
+If ensure cannot verify the stored C0, it tries to disable switchover and
+charging (`BSM=00`, `TCM=00`) and hold automatic refresh off (`EERD=1`).
+The same object remembers this safety hold across `end()`/`begin()`. It refuses
+user and configuration EEPROM reads, user EEPROM writes and setters that
+request persistence. It returns `EEPROM_CLEANUP_FAILED` before I/O.
+Active-only setters still work with `enableEepromWrites=false`.
+
+Prefer another ensure in a later lifecycle. It releases the hold once it
+proves the stored target and verifies cleanup, even if activation then times
+out. `startPersistentAccessStateRecoveryJob()` can also release the hold.
+It clears EERD, so the next eligible refresh loads the stored C0 that ensure
+could not verify. Run ensure soon after recovery.
+
+A chip power-on reset clears the hardware hold. A new driver object, for
+example after a host restart, cannot recognize a previous hold. Its first
+ordinary EEPROM access clears EERD during normal cleanup. Run ensure before
+any other persistent access on a primary-cell system.
 
 The terminal report exposes semantic evidence without requiring raw C0
 interpretation. `persistentTargetVerified` is set at the direct persistent

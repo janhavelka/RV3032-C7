@@ -33,7 +33,7 @@ enum class Err : uint8_t {
   I2C_TIMEOUT = 16,          ///< I2C transaction timed out
   I2C_BUS = 17,              ///< I2C bus error (arbitration lost, etc.)
   EEPROM_VERIFY_FAILED = 18,   ///< Readback or semantic verification did not match
-  EEPROM_CLEANUP_FAILED = 19,  ///< Safe EEPROM access-state cleanup failed
+  EEPROM_CLEANUP_FAILED = 19,  ///< EEPROM cleanup failed or access was refused for safety
   PRIMARY_CELL_ALREADY_ATTEMPTED = 20, ///< Ensure already called this lifecycle
   JOB_RESULT_UNAVAILABLE = 21, ///< Requested typed job result is unavailable
   INCOHERENT_DATA = 22,        ///< Repeated hardware samples did not agree

@@ -413,7 +413,9 @@ struct PrimaryCellConfigurationReport {
   bool writeDurablyVerified = false;
   /// Access-state cleanup was verified or no mutation required cleanup.
   bool cleanupVerified = false;
-  /// Safety cleanup left automatic refresh disabled after uncertain state.
+  /// This attempt held EERD at 1 to prevent refresh from untrusted EEPROM.
+  /// Check cleanupVerified for proof. The same object remembers the hold
+  /// across end()/begin() even if a later attempt fails before cleanup.
   bool autoRefreshHeldDisabledForSafety = false;
 };
 
@@ -1048,7 +1050,7 @@ class RV3032 {
   Status getUserEepromWriteJobResult(UserEepromWriteReport& out) const;
 
   /**
-   * @brief Start explicit recovery of an unproven EEPROM access state.
+   * @brief Recover an unproven EEPROM access state or release a primary-cell safety hold.
    * @param desiredC0 Exact implemented active-PMU value to restore. Bit 7 and
    *        all reserved bits must be zero.
    * @param nowMs Current monotonic time.
@@ -1069,6 +1071,10 @@ class RV3032 {
    *       intended C0 because end() discards the former restoration snapshot.
    *       A failed EEbusy read or ready-phase timeout is retained as the
    *       operation error while bounded direct restoration still proceeds.
+   * @warning Proof of active C0 and Control 1 releases the safety hold.
+   *          Clearing EERD lets the next automatic refresh load the stored C0
+   *          that ensure could not verify. Prefer a later primary-cell ensure
+   *          when possible, or run it soon after recovery.
    */
   Status startPersistentAccessStateRecoveryJob(
       uint8_t desiredC0,
@@ -1444,6 +1450,16 @@ class RV3032 {
   ///       recovery. Failure to prove this operation's own C0/Control 1 cleanup
   ///       sets that cached state; an activation-settle failure after proof does
   ///       not.
+  /// @note A safety hold alone allows another ensure in a later lifecycle.
+  ///       The same object remembers the hold across end()/begin(). It refuses
+  ///       EEPROM reads, user EEPROM writes and setters that request persistence.
+  ///       It returns EEPROM_CLEANUP_FAILED before I/O. Active-only setters still work.
+  ///       Proof of the stored target and cleanup releases the hold even if
+  ///       activation then times out. Explicit access-state recovery can also
+  ///       release it.
+  /// @warning A new driver object cannot recognize a previous hold. Ordinary
+  ///          EEPROM cleanup clears pre-existing EERD. Run ensure before any
+  ///          other persistent access, including after a host restart.
   /// @warning The application transport owner must place both i2cWrite and
   ///          i2cWriteRead in scoped single-physical-attempt mode for the whole
   ///          call. No ensure read or write may recover or retry internally.
@@ -2368,6 +2384,7 @@ class RV3032 {
   uint32_t _eepromWriteFailures = 0;
   // Object-lifetime evidence: passive lifecycle changes cannot prove chip state.
   bool _persistentAccessStateUnproven = false;
+  bool _primaryCellSafetyHold = false;
   bool _primaryCellEnsureAttempted = false;
 
   // Driver state and health tracking
@@ -2455,6 +2472,7 @@ class RV3032 {
   bool eepromQueuePop(uint8_t& reg, uint8_t& value);
   Status processPersistentJob(PersistentOp& op, uint32_t& nowMs,
                               bool& callbackUsed);
+  Status checkPersistentAccess() const;
   Status startPersistentReadJob(uint8_t address, uint8_t length,
                                 uint32_t nowMs, uint32_t timeoutMs);
   Status getConfigurationJobResult(

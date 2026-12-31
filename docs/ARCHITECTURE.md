@@ -414,6 +414,24 @@ semantic `persistentTargetVerified` and `activeTargetVerified` fields at their
 direct proof points. Proven target evidence survives later cleanup/settle
 failure; the safe BSM00/TCM00 hold is not active-target proof.
 
+The driver remembers the safety hold across `end()`/`begin()` on the same
+object. Ordinary EEPROM cleanup would clear EERD. To preserve the hold, the
+driver refuses EEPROM reads, user EEPROM writes and setters that request
+persistence. It returns `EEPROM_CLEANUP_FAILED` before I/O. Active-only setters
+remain available.
+Unproven cleanup still takes precedence and requires explicit recovery.
+
+Prefer a later ensure when cleanup is proven. An early failure preserves the
+hold. Proof of the stored C0 target and cleanup releases it even if activation
+then times out. The recovery job also releases it on proof of active C0 and
+Control 1. Recovery clears EERD, so the next eligible refresh loads the
+unverified stored C0. Run ensure soon after recovery.
+
+Chip POR clears the hardware hold. A new driver object cannot recognize a
+hold left by another object. Normal EEPROM cleanup clears pre-existing EERD.
+On primary-cell systems, run ensure before other persistent access after a
+host restart.
+
 Every normal callback is admitted only when its supplied timeout plus the
 300 ms cleanup reserve fits. Attempt evidence is set immediately before the
 physical callback, late returns stop normal forward progress, and ambiguous
